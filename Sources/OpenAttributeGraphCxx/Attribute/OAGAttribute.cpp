@@ -513,19 +513,24 @@ void invalidateObservers(StoredAttribute *source, bool stored = false) {
     walk_observers({source}, stored ? source : nullptr);
 }
 
-// Called with attributeLock held. Records what a read of `attribute` would: an input of `owner` in its source and in
-// the dependencies on the way there. With `reading` it is an input of that evaluation, else one whatever the rule reads.
-void add_input_locked(OAGAttribute attribute, StoredAttribute *owner, OAGAttribute readAs,
-                      const StoredAttribute *reading) {
+// Called with attributeLock held. Calls `visit` for each attribute that a read of `attribute` records an input in: the
+// dependencies on the way to its source, and the source.
+template <class Visit> void for_each_input_locked(OAGAttribute attribute, const Visit &visit) {
     StoredAttribute *entry;
     for (;; attribute = parent_of_locked(attribute).first) {
         entry = findAttribute(attribute);
         if (entry != nullptr && entry->storage == nullptr && entry->dependency != OAGAttributeNil) {
-            add_input_locked(entry->dependency, owner, readAs, reading);
+            for_each_input_locked(entry->dependency, visit);
         }
         if (parent_of_locked(attribute).first == OAGAttributeNil) break;
     }
-    if (entry == nullptr) return;
+    if (entry != nullptr) visit(entry);
+}
+
+// Called with attributeLock held. Makes `entry` an input of `owner`, read as `readAs`. With `reading` it is an input of
+// that evaluation, else one whatever the rule reads.
+void record_input_locked(StoredAttribute *entry, StoredAttribute *owner, OAGAttribute readAs,
+                         const StoredAttribute *reading) {
     auto *observer = findOrAddObserver(entry, owner, readAs);
     if (reading == nullptr) {
         observer->explicitInput = true;
@@ -535,14 +540,52 @@ void add_input_locked(OAGAttribute attribute, StoredAttribute *owner, OAGAttribu
     observer->known.observe(entry->generation, reading->update);
 }
 
+// Called with attributeLock held. Records what a read of `attribute` would.
+void add_input_locked(OAGAttribute attribute, StoredAttribute *owner, OAGAttribute readAs,
+                      const StoredAttribute *reading) {
+    for_each_input_locked(attribute, [&](StoredAttribute *entry) {
+        record_input_locked(entry, owner, readAs, reading);
+    });
+}
+
+// Called with attributeLock held, after `indirect` got another source. `former` are the inputs that reading its old one
+// recorded. An added input that reads through `indirect` and no longer reaches one of them leaves it, unless the rule
+// was also handed that value: then the record stays as that of a read.
+void forget_former_inputs_locked(const StoredAttribute *indirect, const std::unordered_set<StoredAttribute *> &former) {
+    for (auto *input : former) {
+        for (auto **cursor = &input->observers; *cursor != nullptr;) {
+            auto *observer = *cursor;
+            bool reached = !observer->explicitInput || !reads_through_locked(observer->key.attribute, indirect->id);
+            if (!reached) {
+                for_each_input_locked(observer->key.attribute,
+                                      [&](const StoredAttribute *entry) { reached = reached || entry == input; });
+            }
+            if (!reached && observer->handed == 0) {
+                *cursor = observer->next;
+                forget_input_locked(observer);
+                delete observer;
+                continue;
+            }
+            if (!reached) observer->explicitInput = false;
+            cursor = &observer->next;
+        }
+    }
+}
+
 // Called with attributeLock held. Gives an indirect attribute another source: the rules that read through it are
 // stale, and what they read counts as changed.
 void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
     StoredAttribute *before = resolve_locked(indirect->parent);
+    std::unordered_set<StoredAttribute *> former;
+    for_each_input_locked(indirect->parent, [&](StoredAttribute *entry) { former.insert(entry); });
     indirect->parent = source;
     if (before == nullptr) return;
     StoredAttribute *after = resolve_locked(source);
-    if (after == nullptr) after = before;
+    if (after == nullptr) {
+        // Without a new source the records stay on the old one.
+        after = before;
+        former.erase(before);
+    }
     std::vector<ObservedGeneration *> moved;
     for (auto **cursor = &before->observers; *cursor != nullptr;) {
         auto *observer = *cursor;
@@ -586,6 +629,7 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
         if (observer->explicitInput) add_input_locked(indirect->parent, owner, observer->readAs, nullptr);
         delete observer;
     }
+    forget_former_inputs_locked(indirect, former);
     walk_observers(std::move(stale), nullptr);
 }
 

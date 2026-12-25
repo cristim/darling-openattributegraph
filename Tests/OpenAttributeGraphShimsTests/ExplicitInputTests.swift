@@ -20,6 +20,19 @@ private struct CountingRule: StatefulRule {
     }
 }
 
+private struct ReadingRule: StatefulRule {
+    typealias Value = Int
+
+    let log: Log
+    let source: Attribute<Int>
+
+    mutating func updateValue() {
+        _ = source.value
+        log.evaluations += 1
+        value = log.evaluations
+    }
+}
+
 private struct Pair {
     var first: Int
     var second: Int
@@ -101,6 +114,72 @@ struct ExplicitInputTests {
             #expect(rule.value == 2)
             dependency.value = 2
             #expect(rule.value == 3)
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    // The first source has a dependency, the second has none.
+    @Test
+    func aNewSourceEndsTheDependenciesOfTheOldOne() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let dependency = Attribute(value: 1)
+            let source = IndirectAttribute(source: Attribute(value: 1))
+            source.identifier.indirectDependency = dependency.identifier
+            let other = Attribute(value: 1)
+            let indirect = IndirectAttribute(source: source.attribute)
+            let log = Log()
+            let rule = Attribute(CountingRule(log: log))
+            rule.addInput(indirect.identifier, token: 0)
+            #expect(rule.value == 1)
+
+            for value in 2 ... 4 {
+                indirect.identifier.source = other.identifier
+                _ = rule.value
+                let runs = log.evaluations
+                dependency.value = value
+                _ = rule.value
+                #expect(log.evaluations == runs)
+                indirect.identifier.source = source.identifier
+                _ = rule.value
+            }
+            let runs = log.evaluations
+            dependency.value = 5
+            _ = rule.value
+            #expect(log.evaluations == runs + 1)
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    @Test
+    func aDependencyOfTheOldSourceStaysIfItIsStillReachedOrWasRead() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let shared = Attribute(value: 1)
+            let source = IndirectAttribute(source: Attribute(value: 1))
+            source.identifier.indirectDependency = shared.identifier
+            let indirect = IndirectAttribute(source: source.attribute)
+            indirect.identifier.indirectDependency = shared.identifier
+            let log = Log()
+            let rule = Attribute(CountingRule(log: log))
+            rule.addInput(indirect.identifier, token: 0)
+            #expect(rule.value == 1)
+            indirect.identifier.source = Attribute(value: 1).identifier
+            #expect(rule.value == 2)
+            shared.value = 2
+            #expect(rule.value == 3)
+
+            let read = Attribute(value: 1)
+            let readSource = IndirectAttribute(source: Attribute(value: 1))
+            readSource.identifier.indirectDependency = read.identifier
+            let readIndirect = IndirectAttribute(source: readSource.attribute)
+            let reading = Attribute(ReadingRule(log: Log(), source: readIndirect.attribute))
+            reading.addInput(readIndirect.identifier, token: 0)
+            #expect(reading.value == 1)
+            readIndirect.identifier.source = Attribute(value: 1).identifier
+            #expect(reading.value == 2)
+            read.value = 2
+            #expect(reading.value == 3)
         }
         withExtendedLifetime(graph) {}
     }
