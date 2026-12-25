@@ -38,6 +38,10 @@ public:
         ~Context() OAG_NOEXCEPT;
         
         const bool thread_is_updating() const OAG_NOEXCEPT;
+
+        OAGUniqueID get_id() const OAG_NOEXCEPT {
+            return _id;
+        }
         
         OAG_INLINE OAG_CONSTEXPR
         const bool has_graph() const OAG_NOEXCEPT {
