@@ -855,6 +855,26 @@ struct SubgraphDestructionTests {
         #expect(changes.last == false)
     }
 
+    @Test
+    func aValueKeptAfterItsGraphWasInvalidatedIsReleasedWithTheGraph() {
+        weak var held: Token?
+        do {
+            let graph = Graph()
+            let subgraph = Subgraph(graph: graph)
+            withExtendedLifetime((graph, subgraph)) {
+                graph.invalidate()
+                let token = Token()
+                held = token
+                _ = subgraph.apply { Attribute(value: token) }
+                // The end of an evaluation destroys what was created in the invalidated subgraph.
+                let other = makeSubgraph()
+                _ = other.apply { Attribute(Reading { 1 }).value }
+            }
+            #expect(held != nil)
+        }
+        #expect(held == nil)
+    }
+
     #if OPENATTRIBUTEGRAPH_TEST_HOOKS
     @Test
     func aDestroyedReaderStopsObservingItsInput() {

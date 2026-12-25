@@ -54,16 +54,14 @@ namespace {
 CFRuntimeClass &graph_type_id() {
     static auto dealloc = [](const void* ptr) {
         OAGGraphRef storage = (OAGGraphRef)ptr;
+        // Also for an invalidated graph: values of attributes created in its subgraphs afterwards are kept for it.
+        OAGAttributesForgetGraph(storage);
+        // The deinitializer of a value may have invalidated it.
         if (storage->context.isInvalid()) {
             return;
         }
         OAG::trace::context_destroyed(storage);
-        // A trace callback may have invalidated it.
-        if (storage->context.isInvalid()) {
-            return;
-        }
-        OAGAttributesForgetGraph(storage);
-        // So may the deinitializer of a value.
+        // So may a trace callback.
         if (storage->context.isInvalid()) {
             return;
         }
