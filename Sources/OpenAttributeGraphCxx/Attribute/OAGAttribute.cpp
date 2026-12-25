@@ -605,11 +605,15 @@ bool cancel_update(bool onlyPastDeadline) {
     return cancelled;
 }
 
-// Called without attributeLock. Tells the host of `graph` about an attribute invalidated outside an update.
-void notify_invalidation(OAGGraphRef graph, OAGAttribute attribute) {
-    if (graph != nullptr && !graph->context.isInvalid() && updatingAttribute == OAGAttributeNil) {
-        graph->context.notify_invalidation(attribute);
-    }
+// Called without attributeLock. Tells the host about an attribute invalidated outside an update. The graph is looked
+// up only now: a deinitializer may have released it, which clears the pointer.
+void notify_invalidation(OAGAttribute attribute) {
+    if (updatingAttribute != OAGAttributeNil) return;
+    pthread_mutex_lock(&attributeLock);
+    const auto *entry = resolve_locked(attribute);
+    const OAGGraphRef graph = entry != nullptr ? entry->graph : nullptr;
+    unlock_attributes();
+    if (graph != nullptr && !graph->context.isInvalid()) graph->context.notify_invalidation(attribute);
 }
 
 // Called with attributeLock held. True if the next read of the attribute runs its rule.
@@ -872,13 +876,16 @@ void destroy_values(const void *values) {
 }
 
 // Called while the graph is being invalidated or released. Frees what is kept for it, the values through its main thread
-// handler if it has one.
+// handler if it has one. A released graph is forgotten by its attributes, which may outlive it.
 // A deinitializer of such a value must not strongly read another destroyed attribute of the graph: that aborts.
-void OAGAttributesForgetGraph(OAGGraphRef graph) {
+void OAGAttributesForgetGraph(OAGGraphRef graph, bool released) {
     std::vector<TakenValue> values;
     pthread_mutex_lock(&attributeLock);
     for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-        if (entry->graph == graph) entry->graphDestroyed = true;
+        if (entry->graph != graph) continue;
+        entry->graphDestroyed = true;
+        // An invalidated graph is still there, and its handler destroys what is pending.
+        if (released) entry->graph = nullptr;
     }
     for (auto left = leftValues.begin(); left != leftValues.end();) {
         if (left->second.graph != graph) {
@@ -1162,7 +1169,7 @@ std::vector<StoredAttribute *> search_order_locked(OAGAttribute start, OAGSearch
     order.push_back(first);
     for (size_t position = 0; position < order.size(); ++position) {
         for (StoredAttribute *next : neighbors[order[position]]) {
-            // GUESS: an attribute created outside any subgraph belongs to no graph context and is always followed.
+            // GUESS: an attribute without a graph (created outside any subgraph, or its graph is released) is always followed.
             const bool otherGraph = next->graph != nullptr && first->graph != nullptr && next->graph != first->graph;
             if (otherGraph && !(options & OAGSearchOptionsTraverseGraphContexts)) continue;
             if (seen.insert(next).second) order.push_back(next);
@@ -1240,10 +1247,9 @@ void OAGGraphMutateAttribute(OAGAttribute attribute,
     if (invalidating) {
         pthread_mutex_lock(&attributeLock);
         TakenValue taken = invalidate_value_locked(entry);
-        const OAGGraphRef graph = entry->graph;
         unlock_attributes();
         taken.destroy();
-        notify_invalidation(graph, attribute);
+        notify_invalidation(attribute);
     }
     OAG::trace::emit(data, &OAGTrace::end_modify, attribute);
 }
@@ -1277,7 +1283,7 @@ OAGAttribute OAGGraphGetIndirectAttribute(OAGAttribute attribute) {
 void OAGGraphSetIndirectAttribute(OAGAttribute attribute1, OAGAttribute attribute2) {
     // The invalidation callback looks the attribute up.
     const OAG::AttributeUse use;
-    OAGGraphRef graph = nullptr;
+    bool changed = false;
     const OAG::Graph *traced = nullptr;
     OAGAttribute changedTo = OAGAttributeNil;
     pthread_mutex_lock(&attributeLock);
@@ -1290,14 +1296,14 @@ void OAGGraphSetIndirectAttribute(OAGAttribute attribute1, OAGAttribute attribut
         if (source != entry->parent && !reads_through_locked(source, attribute1)) {
             set_source_locked(entry, source);
             auto *resolved = resolve_locked(attribute1);
-            graph = resolved != nullptr ? resolved->graph : nullptr;
+            changed = true;
             traced = resolved != nullptr ? resolved->data : nullptr;
             changedTo = source;
         }
     }
     unlock_attributes();
     if (traced != nullptr) OAG::trace::emit(traced, &OAGTrace::set_source, attribute1, changedTo);
-    notify_invalidation(graph, attribute1);
+    if (changed) notify_invalidation(attribute1);
 }
 
 namespace {
@@ -1493,7 +1499,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
             const OAG::Graph::UpdateScope scope(entry->data, entry->graph);
             if (entry->data != nullptr) {
                 ++entry->data->updates;
-                if (OAGSwiftMainThreadHandlerGraph() == entry->graph &&
+                if (entry->graph != nullptr && OAGSwiftMainThreadHandlerGraph() == entry->graph &&
                     (OAGSwiftRuleFlags(entry->ruleIndex) & OAGAttributeTypeFlagsMainThread) != 0) {
                     ++entry->data->mainThreadUpdates;
                 }
@@ -1753,7 +1759,6 @@ void OAGGraphInvalidateValue(OAGAttribute attribute) {
         unlock_attributes();
         return;
     }
-    const OAGGraphRef graph = entry->graph;
     const OAGAttribute invalidated = entry->id;
     const OAG::Graph *data = entry->data;
     if (OAG::trace::active()) {
@@ -1765,7 +1770,7 @@ void OAGGraphInvalidateValue(OAGAttribute attribute) {
     TakenValue taken = invalidate_value_locked(entry);
     unlock_attributes();
     taken.destroy();
-    notify_invalidation(graph, invalidated);
+    notify_invalidation(invalidated);
     OAG::trace::emit_graph(data, &OAGTrace::end_invalidation, invalidated);
 }
 
