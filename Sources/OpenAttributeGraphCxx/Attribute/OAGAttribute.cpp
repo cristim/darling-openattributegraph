@@ -1581,15 +1581,12 @@ bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type)
     const bool isPart = parent_of_locked(attribute).first != OAGAttributeNil;
     if (isPart) {
         // Evaluates the source, which has to have a value for a part of it to be set. Setting is not reading: a rule
-        // that sets a part does not depend on it. The read is strong, to go through destroyed offsets, so only for a
-        // source that is there to be read.
+        // that sets a part does not depend on it. The read is strong, to go through destroyed offsets, unless there is
+        // no source to read yet: a dependency may still attach one.
         const auto *source = find_value_place(attribute).owner;
-        if (source == nullptr || (source->selfDestroyed && !source->hasValue)) {
-            unlock_attributes();
-            return false;
-        }
+        const bool weak = source == nullptr || (source->selfDestroyed && !source->hasValue);
         unlock_attributes();
-        if (get_value(attribute, attribute, OAGAttributeNil, 0, type, false).value == nullptr) return false;
+        if (get_value(attribute, attribute, OAGAttributeNil, 0, type, weak).value == nullptr) return false;
         pthread_mutex_lock(&attributeLock);
     }
     ValuePlace place = find_value_place(attribute);

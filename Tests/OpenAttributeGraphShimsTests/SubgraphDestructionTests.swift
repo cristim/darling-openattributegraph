@@ -1004,6 +1004,25 @@ struct SubgraphDestructionTests {
         #expect(!kept.hasValue)
     }
 
+    @Test
+    func settingAnIndirectAttributeLetsItsDependencyReplaceADestroyedSource() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let target = live.apply { Attribute(value: 1) }
+        let unread = doomed.apply { Attribute(Reading { 7 }) }
+        let indirect = live.apply { IndirectAttribute(source: unread) }
+        indirect.dependency = live.apply {
+            Attribute(Reading {
+                indirect.source = target
+                return 0
+            }).identifier
+        }
+        doomed.invalidate()
+        #expect(indirect.attribute.setValue(9))
+        #expect(target.value == 9)
+    }
+
     #if OPENATTRIBUTEGRAPH_TEST_HOOKS
     @Test
     func aDestroyedReaderStopsObservingItsInput() {
