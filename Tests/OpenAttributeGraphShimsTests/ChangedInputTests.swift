@@ -11,6 +11,7 @@ private final class Log {
     var anyChanged: [Bool] = []
     var readsInput = true
     var runs = 0
+    var reader: Attribute<Int>?
 }
 
 private struct TwoReadsRule: StatefulRule {
@@ -52,6 +53,40 @@ private struct SignalRule: StatefulRule {
         log.changes.append([signal.changedValue().changed])
         value = other.value
     }
+}
+
+private struct MainThreadRule: StatefulRule {
+    typealias Value = Int
+
+    static var flags: Flags { .mainThread }
+
+    let source: Attribute<Int>
+    let other: Attribute<Int>
+    let log: Log
+
+    mutating func updateValue() {
+        log.changes.append([source.changedValue().changed, source.changedValue().changed])
+        value = other.value
+    }
+}
+
+/// An external attribute that produces its own value.
+private struct CountingBody: _AttributeBody {
+    let log: Log
+
+    static func _update(_ body: UnsafeMutableRawPointer, attribute _: AnyAttribute) {
+        let log = body.assumingMemoryBound(to: CountingBody.self).pointee.log
+        log.runs += 1
+        withUnsafePointer(to: log.runs) { Graph.setOutputValue($0) }
+    }
+}
+
+private struct DoubleRule: Rule {
+    typealias Value = Int
+
+    let source: Attribute<Int>
+
+    var value: Int { source.value * 2 }
 }
 
 private struct AnyInputRule: StatefulRule {
@@ -126,21 +161,6 @@ private struct MixedReadsRule: StatefulRule {
     }
 }
 
-private struct MainThreadRule: StatefulRule {
-    typealias Value = Int
-
-    static var flags: Flags { .mainThread }
-
-    let source: Attribute<Int>
-    let other: Attribute<Int>
-    let log: Log
-
-    mutating func updateValue() {
-        log.changes.append([source.changedValue().changed, source.changedValue().changed])
-        value = other.value
-    }
-}
-
 private struct CountingRule: Rule {
     typealias Value = Int
 
@@ -153,23 +173,106 @@ private struct CountingRule: Rule {
     }
 }
 
-/// An external attribute that produces its own value.
-private struct CountingBody: _AttributeBody {
-    let log: Log
+private struct Pair {
+    var first: Int
+    var second: Int
+}
 
-    static func _update(_ body: UnsafeMutableRawPointer, attribute _: AnyAttribute) {
-        let log = body.assumingMemoryBound(to: CountingBody.self).pointee.log
-        log.runs += 1
-        withUnsafePointer(to: log.runs) { Graph.setOutputValue($0) }
+/// An external attribute whose body produces 100.
+private struct HundredBody: _AttributeBody {
+    static func _update(_: UnsafeMutableRawPointer, attribute _: AnyAttribute) {
+        withUnsafePointer(to: 100) { Graph.setOutputValue($0) }
     }
 }
 
-private struct DoubleRule: Rule {
+/// Reads `log.reader`, which `OtherReader` makes it do, and gives its other input up once it hears no more of it.
+private struct GivingUpRule: StatefulRule {
     typealias Value = Int
 
-    let source: Attribute<Int>
+    let input: Attribute<Int>
+    let trigger: Attribute<Int>
+    let log: Log
 
-    var value: Int { source.value * 2 }
+    mutating func updateValue() {
+        log.runs += 1
+        let value = trigger.value
+        if Graph.anyInputsChanged(excluding: [trigger.identifier]) || !hasValue {
+            self.value = value + (log.readsInput ? input.value : 0)
+        }
+    }
+}
+
+private struct OtherReader: StatefulRule {
+    typealias Value = Int
+
+    let toggle: Attribute<Int>
+    let log: Log
+
+    mutating func updateValue() {
+        _ = toggle.value
+        value = log.reader?.value ?? 1
+    }
+}
+
+/// Reads the first field through an offset attribute that it creates anew in every update.
+private struct FreshOffsetRule: StatefulRule {
+    typealias Value = Int
+
+    let pair: Attribute<Pair>
+    let trigger: Attribute<Int>
+    let log: Log
+
+    mutating func updateValue() {
+        let first = pair[offset: { .of(&$0.first) }]
+        log.changes.append([first.changedValue().changed])
+        value = trigger.value
+    }
+}
+
+private struct PartSettingRule: StatefulRule {
+    typealias Value = Int
+
+    let part: Attribute<Int>
+    let log: Log
+
+    mutating func updateValue() {
+        log.runs += 1
+        _ = part.setValue(log.runs)
+        value = 0
+    }
+}
+
+/// Reads its input only once, and counts the changes it hears of.
+private struct SeedRule: StatefulRule {
+    typealias Value = Int
+
+    let input: Attribute<Int>
+
+    mutating func updateValue() {
+        if !hasValue {
+            value = input.value
+        } else if Graph.anyInputsChanged(excluding: []) {
+            value += 1
+        }
+    }
+}
+
+private struct Nested {
+    var pair: Pair
+}
+
+/// Reads a member and, through another offset attribute, its first field, which starts at the same byte.
+private struct NestedFieldRule: StatefulRule {
+    typealias Value = Int
+
+    let pair: Attribute<Pair>
+    let first: Attribute<Int>
+    let log: Log
+
+    mutating func updateValue() {
+        log.anyChanged.append(Graph.anyInputsChanged(excluding: [first.identifier]))
+        value = pair.value.second + first.value
+    }
 }
 
 private final class Current {
@@ -204,11 +307,6 @@ private struct InvalidatingRule: Rule {
         if value == 2 { doomed.invalidate() }
         return value
     }
-}
-
-private struct Pair {
-    var first: Int
-    var second: Int
 }
 
 @MainActor
@@ -279,6 +377,51 @@ struct ChangedInputTests {
             source.invalidateValue()
             #expect(source.identifier.hasValue)
             #expect(source.value == 7)
+        }
+    }
+
+    @Test
+    func readsOnAnotherThreadCountForTheSameUpdate() {
+        withGraph { graph, _ in
+            let log = Log()
+            let source = Attribute(value: 1)
+            let other = Attribute(value: 1)
+            let rule = Attribute(MainThreadRule(source: source, other: other, log: log))
+            func update() {
+                graph.withMainThreadHandler(runOnAnotherThread) { _ = rule.value }
+            }
+            update()
+            other.value = 2
+            update()
+            source.value = 2
+            update()
+            #expect(log.changes == [[true, true], [false, false], [true, true]])
+        }
+    }
+
+    @Test
+    func invalidatedExternalAttributeRunsItsBodyAgain() {
+        withSubgraph {
+            let log = Log()
+            let attribute: Attribute<Int> = withUnsafePointer(to: CountingBody(log: log)) { body in
+                Attribute(body: body, value: nil, flags: .external) { CountingBody._update }
+            }
+            #expect(attribute.value == 1)
+            attribute.invalidateValue()
+            #expect(attribute.value == 2)
+        }
+    }
+
+    @Test
+    func mutatingAnExternalBodyKeepsTheValueAndCountsAsChanged() {
+        withSubgraph {
+            let log = Log()
+            let source = Attribute(value: 7)
+            let rule = Attribute(TwoReadsRule(source: source, other: Attribute(value: 0), log: log))
+            _ = rule.value
+            source.mutateBody(as: External<Int>.self, invalidating: true) { _ in }
+            #expect(rule.value == 7)
+            #expect(log.changes.last == [true, true])
         }
     }
 
@@ -462,6 +605,177 @@ struct ChangedInputTests {
     }
 
     @Test
+    func anyInputsChangedSeesAnAddedSignalOnce() {
+        withSubgraph {
+            let log = Log()
+            let signal = Attribute(type: Void.self)
+            let trigger = Attribute(value: 1)
+            let rule = Attribute(SometimesReadingRule(input: Attribute(value: 1), trigger: trigger, log: log))
+            rule.addInput(signal, token: 0)
+            _ = rule.value
+            signal.invalidateValue()
+            _ = rule.value
+            trigger.value = 2
+            _ = rule.value
+            #expect(log.anyChanged.suffix(2) == [true, false])
+            // It is never read, and stays an input all the same.
+            signal.invalidateValue()
+            _ = rule.value
+            #expect(log.anyChanged.last == true)
+        }
+    }
+
+
+    @Test
+    func anyInputsChangedCostsTheSameInALargeGraph() {
+        withSubgraph {
+            let log = Log()
+            let trigger = Attribute(value: 0)
+            let rule = Attribute(SometimesReadingRule(input: Attribute(value: 1), trigger: trigger, log: log))
+            _ = rule.value
+            var next = 0
+            // The shortest of several times that 50 updates take.
+            func cost() -> Duration {
+                (0 ..< 5).map { _ in
+                    ContinuousClock().measure {
+                        for _ in 0 ..< 50 {
+                            next += 1
+                            trigger.value = next
+                            _ = rule.value
+                        }
+                    }
+                }.min()!
+            }
+            let small = cost()
+            for index in 0 ..< 40_000 {
+                _ = Attribute(value: index)
+            }
+            // A walk over all attributes is some 1000 times slower, so a busy machine does not fail this.
+            #expect(cost() < small * 20)
+        }
+    }
+
+
+    @Test
+    func aValueSetAfterAnInvalidationStands() {
+        withSubgraph {
+            for value in [5, 100] {
+                let attribute: Attribute<Int> = withUnsafePointer(to: HundredBody()) { body in
+                    Attribute(body: body, value: nil, flags: .external) { HundredBody._update }
+                }
+                #expect(attribute.value == 100)
+                attribute.invalidateValue()
+                // The attribute keeps its value, so setting that one is no change.
+                #expect(attribute.setValue(value) == (value != 100))
+                #expect(attribute.value == value)
+                // Also the kept value, which is not the body's, stands.
+                attribute.invalidateValue()
+                #expect(!attribute.setValue(value))
+                #expect(attribute.value == value)
+            }
+        }
+    }
+
+
+    @Test
+    func anInputThatWasGivenUpStopsRunningTheRule() {
+        withSubgraph {
+            let log = Log()
+            let toggle = Attribute(value: 0)
+            let input = Attribute(OtherReader(toggle: toggle, log: log))
+            let rule = Attribute(GivingUpRule(input: input, trigger: Attribute(value: 1), log: log))
+            _ = rule.value
+            // The rule no longer reads its input, and the input now depends on the rule.
+            log.readsInput = false
+            log.reader = rule
+            toggle.value = 1
+            log.runs = 0
+            for _ in 0 ..< 8 {
+                _ = rule.value
+                _ = input.value
+            }
+            #expect(log.runs == 1)
+        }
+    }
+
+    @Test
+    func anyInputsChangedReportsEveryChangeOfAnInputThatIsNoLongerRead() {
+        withSubgraph {
+            let log = Log()
+            let input = Attribute(value: 1)
+            let trigger = Attribute(value: 1)
+            let rule = Attribute(SometimesReadingRule(input: input, trigger: trigger, log: log))
+            _ = rule.value
+            log.readsInput = false
+            input.value = 2
+            _ = rule.value
+            input.value = 3
+            trigger.value = 2
+            _ = rule.value
+            #expect(log.anyChanged.suffix(2) == [true, true])
+        }
+    }
+
+    @Test
+    func aNewOffsetAttributeForTheSameFieldIsTheSameInput() {
+        withSubgraph {
+            let log = Log()
+            let pair = Attribute(value: Pair(first: 1, second: 2))
+            let trigger = Attribute(value: 1)
+            let rule = Attribute(FreshOffsetRule(pair: pair, trigger: trigger, log: log))
+            _ = rule.value
+            trigger.value = 2
+            _ = rule.value
+            #expect(log.changes == [[true], [false]])
+        }
+    }
+
+
+    @Test
+    func settingAPartDoesNotMakeItAnInput() {
+        withSubgraph {
+            let pair = Attribute(value: Pair(first: 1, second: 2))
+            let logs = [Log(), Log()]
+            let first = Attribute(PartSettingRule(part: pair[offset: { .of(&$0.first) }], log: logs[0]))
+            let second = Attribute(PartSettingRule(part: pair[offset: { .of(&$0.second) }], log: logs[1]))
+            for _ in 0 ..< 8 {
+                _ = first.value
+                _ = second.value
+            }
+            #expect(logs.map(\.runs) == [1, 1])
+        }
+    }
+
+
+    @Test
+    func anyInputsChangedReportsEveryChangeToARuleThatDoesNotReadAgain() {
+        withSubgraph {
+            let input = Attribute(value: 1)
+            let rule = Attribute(SeedRule(input: input))
+            var seeds = [rule.value]
+            for value in 2 ... 6 {
+                input.value = value
+                seeds.append(rule.value)
+            }
+            #expect(seeds == [1, 2, 3, 4, 5, 6])
+        }
+    }
+
+    @Test
+    func excludingAFieldDoesNotExcludeTheMemberThatStartsWithIt() {
+        withSubgraph {
+            let log = Log()
+            let nested = Attribute(value: Nested(pair: Pair(first: 1, second: 2)))
+            let pair = nested[offset: { .of(&$0.pair) }]
+            let rule = Attribute(NestedFieldRule(pair: pair, first: pair[offset: { .of(&$0.first) }], log: log))
+            _ = rule.value
+            nested.value = Nested(pair: Pair(first: 1, second: 5))
+            #expect(rule.value == 6)
+            #expect(log.anyChanged.last == true)
+        }
+    }
+
+    @Test
     func anyInputsChangedSurvivesTheDestructionOfAnInput() {
         withGraph { graph, _ in
             let log = Log()
@@ -501,68 +815,6 @@ struct ChangedInputTests {
             source.value = Pair(first: 5, second: 1)
             #expect(rule.value == 7)
             #expect(log.anyChanged.last == false)
-        }
-    }
-
-    @Test
-    func anyInputsChangedSeesAnAddedSignalOnce() {
-        withSubgraph {
-            let log = Log()
-            let signal = Attribute(type: Void.self)
-            let trigger = Attribute(value: 1)
-            let rule = Attribute(SometimesReadingRule(input: Attribute(value: 1), trigger: trigger, log: log))
-            rule.addInput(signal, token: 0)
-            _ = rule.value
-            signal.invalidateValue()
-            _ = rule.value
-            trigger.value = 2
-            _ = rule.value
-            #expect(log.anyChanged.suffix(2) == [true, false])
-        }
-    }
-
-    @Test
-    func readsOnAnotherThreadCountForTheSameUpdate() {
-        withGraph { graph, _ in
-            let log = Log()
-            let source = Attribute(value: 1)
-            let other = Attribute(value: 1)
-            let rule = Attribute(MainThreadRule(source: source, other: other, log: log))
-            func update() {
-                graph.withMainThreadHandler(runOnAnotherThread) { _ = rule.value }
-            }
-            update()
-            other.value = 2
-            update()
-            source.value = 2
-            update()
-            #expect(log.changes == [[true, true], [false, false], [true, true]])
-        }
-    }
-
-    @Test
-    func invalidatedExternalAttributeRunsItsBodyAgain() {
-        withSubgraph {
-            let log = Log()
-            let attribute: Attribute<Int> = withUnsafePointer(to: CountingBody(log: log)) { body in
-                Attribute(body: body, value: nil, flags: .external) { CountingBody._update }
-            }
-            #expect(attribute.value == 1)
-            attribute.invalidateValue()
-            #expect(attribute.value == 2)
-        }
-    }
-
-    @Test
-    func mutatingAnExternalBodyKeepsTheValueAndCountsAsChanged() {
-        withSubgraph {
-            let log = Log()
-            let source = Attribute(value: 7)
-            let rule = Attribute(TwoReadsRule(source: source, other: Attribute(value: 0), log: log))
-            _ = rule.value
-            source.mutateBody(as: External<Int>.self, invalidating: true) { _ in }
-            #expect(rule.value == 7)
-            #expect(log.changes.last == [true, true])
         }
     }
 }

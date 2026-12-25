@@ -44,6 +44,35 @@ private struct Observed: Equatable {
     }
 }
 
+private struct Holder {
+    var observed: Observed
+}
+
+private struct HolderRule: Rule {
+    let holder: Holder
+
+    var value: Holder { holder }
+}
+
+private struct ConstantRule: Rule {
+    let source: Attribute<Int>
+
+    var value: Int {
+        _ = source.value
+        return 7
+    }
+}
+
+private struct ChangeCounter: Rule {
+    let source: Attribute<Int>
+    let log: Log
+
+    var value: Int {
+        if source.changedValue().changed { log.runs += 1 }
+        return log.runs
+    }
+}
+
 private struct Pair {
     var number: Int
     var log: Log?
@@ -117,6 +146,50 @@ struct SetValueTests {
     }
 
     @Test
+    func settingAPartReachesTheReadersOfTheWhole() {
+        withSubgraph {
+            let log = Log()
+            let whole = Attribute(value: Pair(number: 1, log: nil))
+            let rule = Attribute(CountingRule(source: whole, log: log))
+            let part = whole[offset: { _ in PointerOffset<Pair, Int>(byteOffset: 0) }]
+            #expect(rule.value == 1)
+            #expect(part.setValue(2))
+            #expect(rule.value == 2)
+            // The whole has this value already.
+            #expect(!whole.setValue(Pair(number: 2, log: nil)))
+            #expect(rule.value == 2)
+        }
+    }
+
+    @Test
+    func aPartCanLoseItsValueDuringTheComparison() {
+        withSubgraph {
+            let log = Log()
+            // An invalidated rule gives up its value; a value set from outside keeps it.
+            let whole = Attribute(HolderRule(holder: Holder(observed: Observed(number: 1, log: log))))
+            let part = whole[offset: { _ in PointerOffset<Holder, Observed>(byteOffset: 0) }]
+            log.whenCompared = { whole.invalidateValue() }
+            #expect(!part.setValue(Observed(number: 2, log: log)))
+            #expect(log.whenCompared == nil)
+            #expect(whole.setValue(Holder(observed: Observed(number: 3, log: log))))
+            #expect(part.value.number == 3)
+        }
+    }
+
+    @Test
+    func anEqualOutputOfARuleIsAChange() {
+        withSubgraph {
+            let log = Log()
+            let source = Attribute(value: 1)
+            let constant = Attribute(ConstantRule(source: source))
+            let changes = Attribute(ChangeCounter(source: constant, log: log))
+            #expect(changes.value == 1)
+            #expect(source.setValue(2))
+            #expect(changes.value == 2)
+        }
+    }
+
+    @Test
     func anInvalidatedValueStillCountsAsAChange() {
         withSubgraph {
             let log = Log()
@@ -124,6 +197,7 @@ struct SetValueTests {
             let rule = Attribute(CountingRule(source: source, log: log))
             #expect(rule.value == 1)
 
+            // The attribute keeps its value, so setting that value again is no further change.
             source.invalidateValue()
             #expect(!source.setValue(1))
             #expect(rule.value == 2)

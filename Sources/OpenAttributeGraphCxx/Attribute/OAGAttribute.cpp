@@ -95,18 +95,35 @@ struct Seen {
     }
 };
 
+// What a rule read. Offset attributes are told apart by their source and the bytes they cover, not by their id: a rule
+// can create a new one for the same member in every update.
+struct ReadKey {
+    OAGAttribute attribute;
+    uint64_t offset;
+    // kWhole when the attribute itself was read.
+    uint64_t size;
+
+    bool operator==(const ReadKey &other) const {
+        return attribute == other.attribute && offset == other.offset && size == other.size;
+    }
+};
+constexpr uint64_t kWhole = UINT64_MAX;
+
 struct ObservedGeneration {
     OAGAttribute owner;
-    // What the owner read: the attribute itself, or one with an offset or an indirect one that leads to it.
+    // What the owner read last: the attribute itself, or one with an offset or an indirect one that leads to it.
     OAGAttribute readAs;
+    ReadKey key;
     ObservedGeneration *next;
     // By reading the value, and by reading it or asking OAGGraphAnyInputsChanged, which does not show the value.
     Seen read;
     Seen known;
     // Added with OAGGraphAddInput: an input whether or not the owner reads it.
     bool explicitInput = false;
-    // The update of the owner in which a read for it last handed the value out, also while it was not running.
+    // The update of the owner in which a read for it last handed the value out, also while it was not running, and
+    // the one in which anyInputsChanged reported a change.
     uint64_t handed = 0;
+    uint64_t heard = 0;
 };
 
 struct StoredAttribute {
@@ -143,6 +160,8 @@ struct StoredAttribute {
     bool external = false;
     // Number of the latest evaluation of the rule, the running one while it is updating.
     uint64_t update = 0;
+    // The inputs of the rule: each attribute it observes, with its record in that attribute's observers.
+    std::vector<std::pair<StoredAttribute *, ObservedGeneration *>> inputs;
     // What OAGGraphGetAttributeInfo hands out; created on first use and kept for the life of the attribute.
     OAGAttributeType *typeInfo = nullptr;
     // The attribute is destroyed with this subgraph (see adopt_locked). Usually `subgraph`; offset and indirect
@@ -152,6 +171,8 @@ struct StoredAttribute {
     bool selfDestroyed = false;
     // The graph behind `graph`, which unlike it is never freed.
     OAG::Graph *data = nullptr;
+    // The number of bytes an offset attribute covers, 0 if it was created without one.
+    uint64_t size = 0;
     // Made by OAGGraphReadCachedAttribute, and the hash of its body.
     bool cached = false;
     long cacheHash = 0;
@@ -172,7 +193,6 @@ struct StoredAttribute {
 
 pthread_mutex_t attributeLock = PTHREAD_MUTEX_INITIALIZER;
 StoredAttribute *attributes = nullptr;
-uint32_t nextAttributeID = 4;
 // Running rule evaluations and callbacks, on all threads.
 uint32_t attributeUses = 0;
 bool destructionPending = false;
@@ -182,6 +202,13 @@ bool handingOver = false;
 uint64_t updateCount = 0;
 // updateCount when a change last could not mark a rule because that was running.
 uint64_t missedMarkAt = 0;
+
+// The outside values of destroyed attributes, which a strong read still gets. Never freed.
+struct LeftValue {
+    const OAG::swift::metadata *type;
+    void *storage;
+};
+std::unordered_map<OAGAttribute, LeftValue> &leftValues = *new std::unordered_map<OAGAttribute, LeftValue>;
 
 // A trace event that arose with attributeLock held: an attribute got dirty, or, with an input, an edge.
 struct PendingEvent {
@@ -206,19 +233,25 @@ void unlock_attributes() {
     }
 }
 
-// Every attribute in `attributes`, by its id. Never destroyed: threads may still use the graph while the process exits.
-std::unordered_map<OAGAttribute, StoredAttribute *> &attributesByID = *new std::unordered_map<OAGAttribute, StoredAttribute *>;
+// Ids are consecutive multiples of kAttributeIDStride and never reused, so a lookup, which every read and write does,
+// is an index into this table. Slot 0 belongs to no attribute, and destroyed ones leave theirs empty. Never destroyed:
+// threads may still use the graph while the process exits.
+constexpr uint32_t kAttributeIDStride = 4;
+std::vector<StoredAttribute *> &attributeTable = *new std::vector<StoredAttribute *>{nullptr};
 
 StoredAttribute *findAttribute(OAGAttribute id) {
-    const auto found = attributesByID.find(id);
-    return found != attributesByID.end() ? found->second : nullptr;
+    const size_t value = static_cast<size_t>(id);
+    const size_t index = value / kAttributeIDStride;
+    if (value % kAttributeIDStride != 0 || index >= attributeTable.size()) return nullptr;
+    return attributeTable[index];
 }
 
-// Called with attributeLock held.
-void link_attribute_locked(StoredAttribute *entry) {
+// Called with attributeLock held. Gives the attribute its id and makes it findable.
+void registerAttribute(StoredAttribute *entry) {
+    entry->id = static_cast<OAGAttribute>(attributeTable.size() * kAttributeIDStride);
+    attributeTable.push_back(entry);
     entry->next = attributes;
     attributes = entry;
-    attributesByID.emplace(entry->id, entry);
 }
 
 // Called with attributeLock held. The attribute that an offset or indirect one stands for, or the attribute itself.
@@ -257,41 +290,123 @@ struct TakenValue {
 };
 
 TakenValue allocate_value(const OAG::swift::metadata *type) {
+    const auto *witnesses = type->getValueWitnesses();
     TakenValue value;
     value.type = type;
-    value.buffer = malloc(std::max<size_t>(type->getValueWitnesses()->getStride(), 1));
-    if (value.buffer == nullptr) OAG::precondition_failure("attribute value allocation failure");
+    if (posix_memalign(&value.buffer, std::max<size_t>(witnesses->getAlignment(), sizeof(void *)),
+                       std::max<size_t>(witnesses->getStride(), 1)) != 0) {
+        OAG::precondition_failure("attribute value allocation failure");
+    }
     return value;
+}
+
+TakenValue take_value(const OAG::swift::metadata *type, void *storage) {
+    TakenValue taken = allocate_value(type);
+    type->vw_initializeWithTake(reinterpret_cast<swift::OpaqueValue *>(taken.buffer),
+                                reinterpret_cast<swift::OpaqueValue *>(storage));
+    return taken;
+}
+
+TakenValue copy_value(const OAG::swift::metadata *type, void *storage) {
+    TakenValue copy = allocate_value(type);
+    type->vw_initializeWithCopy(reinterpret_cast<swift::OpaqueValue *>(copy.buffer),
+                                reinterpret_cast<swift::OpaqueValue *>(storage));
+    return copy;
 }
 
 // Called with attributeLock held. Moves the value of the attribute out (the attribute has no value afterwards).
 TakenValue take_value_locked(StoredAttribute *entry) {
     if (!entry->hasValue) return {};
-    TakenValue taken = allocate_value(entry->type);
-    entry->type->vw_initializeWithTake(reinterpret_cast<swift::OpaqueValue *>(taken.buffer),
-                                       reinterpret_cast<swift::OpaqueValue *>(entry->storage));
     entry->hasValue = false;
-    return taken;
+    return take_value(entry->type, entry->storage);
 }
 
-TakenValue copy_value_locked(const StoredAttribute *entry) {
-    TakenValue copy = allocate_value(entry->type);
-    entry->type->vw_initializeWithCopy(reinterpret_cast<swift::OpaqueValue *>(copy.buffer),
-                                       reinterpret_cast<swift::OpaqueValue *>(entry->storage));
-    return copy;
+// Where the value of an attribute is stored: offset and indirect attributes use the storage of their source.
+struct ValuePlace {
+    StoredAttribute *owner;
+    void *address;
+};
+
+// Called with attributeLock held.
+ValuePlace find_value_place(OAGAttribute attribute) {
+    uint64_t offset = 0;
+    auto *owner = findAttribute(attribute);
+    while (owner != nullptr && owner->parent != OAGAttributeNil) {
+        offset += owner->offset;
+        owner = findAttribute(owner->parent);
+    }
+    return {owner, owner != nullptr ? static_cast<char *>(owner->storage) + offset : nullptr};
 }
 
 // Called with attributeLock held.
-ObservedGeneration *findOrAddObserver(StoredAttribute *input, OAGAttribute owner, OAGAttribute readAs) {
+ReadKey read_key(OAGAttribute attribute) {
+    ReadKey key{attribute, 0, kWhole};
+    // An indirect attribute (one with a default source) stands for itself, as its source can change.
+    for (auto *entry = findAttribute(attribute);
+         entry != nullptr && entry->parent != OAGAttributeNil && entry->defaultSource == OAGAttributeNil;
+         entry = findAttribute(entry->parent)) {
+        if (key.size == kWhole) key.size = entry->size;
+        key.offset += entry->offset;
+        key.attribute = entry->parent;
+    }
+    return key;
+}
+
+// Called with attributeLock held.
+ObservedGeneration *findOrAddObserver(StoredAttribute *input, StoredAttribute *owner, OAGAttribute readAs) {
+    const ReadKey key = read_key(readAs);
     auto **cursor = &input->observers;
-    while (*cursor != nullptr && ((*cursor)->owner != owner || (*cursor)->readAs != readAs)) {
+    while (*cursor != nullptr && ((*cursor)->owner != owner->id || !((*cursor)->key == key))) {
         cursor = &(*cursor)->next;
     }
     if (*cursor == nullptr) {
-        *cursor = new ObservedGeneration{owner, readAs, nullptr};
-        if (OAG::trace::active()) pendingEvents.push_back({input->data, owner, input->id});
+        *cursor = new ObservedGeneration{owner->id, readAs, key, nullptr};
+        owner->inputs.emplace_back(input, *cursor);
+        if (OAG::trace::active()) pendingEvents.push_back({input->data, owner->id, input->id});
     }
+    (*cursor)->readAs = readAs;
     return *cursor;
+}
+
+// Called with attributeLock held, before a record of an input is deleted.
+void forget_input_locked(const ObservedGeneration *observer) {
+    auto *owner = findAttribute(observer->owner);
+    if (owner == nullptr) return;
+    auto &inputs = owner->inputs;
+    inputs.erase(std::remove_if(inputs.begin(), inputs.end(),
+                                [observer](const auto &record) { return record.second == observer; }),
+                 inputs.end());
+}
+
+// Called with attributeLock held. True if `entry` is `rule` or observes it, also through others.
+bool depends_on(StoredAttribute *entry, const StoredAttribute *rule) {
+    std::vector<StoredAttribute *> pending{entry};
+    std::unordered_set<StoredAttribute *> visited;
+    while (!pending.empty()) {
+        auto *next = pending.back();
+        pending.pop_back();
+        if (next == rule) return true;
+        if (!visited.insert(next).second) continue;
+        for (const auto &record : next->inputs) pending.push_back(record.first);
+    }
+    return false;
+}
+
+// Called with attributeLock held, after an evaluation of the rule. A rule that heard of a change of an input and did
+// not read it may have given that input up. It is dropped only if it depends on the rule: the two would make each other
+// stale for ever. Any other stays, as the rule may act on the change without reading.
+void drop_given_up_inputs(StoredAttribute *rule) {
+    auto &inputs = rule->inputs;
+    inputs.erase(std::remove_if(inputs.begin(), inputs.end(), [rule](const auto &record) {
+        auto [input, observer] = record;
+        if (observer->explicitInput || observer->heard != rule->update || observer->handed == rule->update) return false;
+        if (!depends_on(input, rule)) return false;
+        auto **cursor = &input->observers;
+        while (*cursor != observer) cursor = &(*cursor)->next;
+        *cursor = observer->next;
+        delete observer;
+        return true;
+    }), inputs.end());
 }
 
 // Called with attributeLock held.
@@ -357,7 +472,13 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
         moved.push_back(observer);
     }
     for (auto *observer : moved) {
-        auto *target = findOrAddObserver(after, observer->owner, observer->readAs);
+        forget_input_locked(observer);
+        auto *owner = findAttribute(observer->owner);
+        if (owner == nullptr) {
+            delete observer;
+            continue;
+        }
+        auto *target = findOrAddObserver(after, owner, observer->readAs);
         ObservedGeneration *next = target->next;
         const bool explicitInput = target->explicitInput || observer->explicitInput;
         const uint64_t handed = std::max(target->handed, observer->handed);
@@ -391,12 +512,9 @@ void cancel_locked(StoredAttribute *rule) {
 
 // Called with attributeLock held, after a cancelled evaluation: what it saw for the first time is news again.
 void forget_reads_locked(const StoredAttribute *rule) {
-    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-        for (auto *observer = entry->observers; observer != nullptr; observer = observer->next) {
-            if (observer->owner != rule->id) continue;
-            for (Seen *seen : {&observer->read, &observer->known}) {
-                if (seen->update == rule->update) seen->generation = seen->previousGeneration;
-            }
+    for (const auto &[entry, observer] : rule->inputs) {
+        for (Seen *seen : {&observer->read, &observer->known}) {
+            if (seen->update == rule->update) seen->generation = seen->previousGeneration;
         }
     }
 }
@@ -460,11 +578,6 @@ void destroy_attribute(StoredAttribute *entry) {
     }
     if (entry->hasValue) entry->type->vw_destroy(reinterpret_cast<swift::OpaqueValue *>(entry->storage));
     free(entry->storage);
-    while (entry->observers != nullptr) {
-        auto *next = entry->observers->next;
-        delete entry->observers;
-        entry->observers = next;
-    }
     free(entry->typeInfo);
     if (entry->ruleIndex != 0) OAGSwiftReleaseRuleType(entry->ruleIndex);
     if (entry->data != nullptr) --entry->data->nodes;
@@ -511,7 +624,7 @@ void destroy_invalidated_locked(OAGAttribute keep) {
                 continue;
             }
             *cursor = entry->next;
-            attributesByID.erase(entry->id);
+            attributeTable[static_cast<size_t>(entry->id) / kAttributeIDStride] = nullptr;
             removed.insert(entry->id);
             batch.push_back(entry);
         }
@@ -525,7 +638,22 @@ void destroy_invalidated_locked(OAGAttribute keep) {
                     continue;
                 }
                 *cursor = observer->next;
+                forget_input_locked(observer);
                 delete observer;
+            }
+        }
+        for (auto *entry : batch) {
+            while (entry->observers != nullptr) {
+                auto *observer = entry->observers;
+                entry->observers = observer->next;
+                forget_input_locked(observer);
+                delete observer;
+            }
+            // A value set from outside stays readable, as in an attribute that outlives its released subgraph.
+            if (entry->hasValue && (entry->external || entry->ruleIndex == 0)) {
+                leftValues.emplace(entry->id, LeftValue{entry->type, entry->storage});
+                entry->storage = nullptr;
+                entry->hasValue = false;
             }
         }
         unlock_attributes();
@@ -584,21 +712,27 @@ TakenValue invalidate_value_locked(StoredAttribute *entry) {
     return taken;
 }
 
+// Called with attributeLock held. A value set from outside stands: a pending run of an external body, which an
+// invalidation asks for, must not replace it.
+void keep_set_value(StoredAttribute *entry) {
+    if (entry->external && !entry->updating) entry->needsEvaluation = false;
+}
+
 OAGAttribute create_offset_attribute(OAGAttribute attribute, uint64_t offset, std::optional<uint64_t> size,
                                      OAGAttribute defaultSource = OAGAttributeNil) {
     const OAGSubgraphRef current = OAGSubgraphGetCurrent();
     pthread_mutex_lock(&attributeLock);
-    if (findAttribute(attribute) == nullptr) {
+    if (findAttribute(attribute) == nullptr && leftValues.count(attribute) == 0) {
         unlock_attributes();
         return OAGAttributeNil;
     }
-    auto *entry = new StoredAttribute{nextAttributeID, nullptr, nullptr, false, 0,
+    auto *entry = new StoredAttribute{0, nullptr, nullptr, false, 0,
                                       nullptr, nullptr, false, false, attribute, OAGAttributeNil, offset,
                                       0, nullptr, nullptr, nullptr, nullptr, defaultSource};
+    entry->size = size.value_or(0);
     adopt_locked(entry, current);
+    registerAttribute(entry);
     const OAGAttribute id = entry->id;
-    nextAttributeID += 4;
-    link_attribute_locked(entry);
     // It has no graph of its own.
     const auto *source = resolve_locked(id);
     const OAG::Graph *graph = source != nullptr ? source->data : nullptr;
@@ -754,11 +888,7 @@ std::vector<OAG::AttributeSnapshot> OAG::attribute_snapshots(const Graph *graph,
         positions.emplace(entry->id, result.size());
         result.push_back(snapshot_locked(entry, resolved->data));
         if (valueLimit == 0 || !entry->hasValue) continue;
-        TakenValue copy{entry->type, malloc(std::max<size_t>(entry->type->getValueWitnesses()->getStride(), 1))};
-        if (copy.buffer == nullptr) OAG::precondition_failure("attribute value allocation failure");
-        entry->type->vw_initializeWithCopy(reinterpret_cast<::swift::OpaqueValue *>(copy.buffer),
-                                           reinterpret_cast<::swift::OpaqueValue *>(entry->storage));
-        values.emplace_back(result.size() - 1, copy);
+        values.emplace_back(result.size() - 1, copy_value(entry->type, entry->storage));
     }
     // The inputs that a search would follow.
     for (const auto *input : entries) {
@@ -800,16 +930,17 @@ std::vector<OAG::AttributeSnapshot> OAG::stack_snapshots() {
          entry = findAttribute(entry->reader)) {
         AttributeSnapshot frame = snapshot_locked(entry, entry->data);
         frame.bodyMetadata = entry->bodyType;
-        // All it ever read, as it may not have read them yet this time. Newest first in the list.
-        for (const auto *input = attributes; input != nullptr; input = input->next) {
-            for (const auto *observer = input->observers; observer != nullptr; observer = observer->next) {
-                if (observer->owner != entry->id) continue;
-                const Seen &seen = observer->known;
-                // GUESS: an input that is stale and not evaluated yet counts as unchanged.
-                const uint64_t before = seen.update == entry->update ? seen.previousGeneration : seen.generation;
-                frame.inputs.insert(frame.inputs.begin(), observer->readAs);
-                frame.changed.insert(frame.changed.begin(), before != input->generation);
-            }
+        // All it ever read, as it may not have read them yet this time, inputs in the order of their creation.
+        auto inputs = entry->inputs;
+        std::reverse(inputs.begin(), inputs.end());
+        std::stable_sort(inputs.begin(), inputs.end(),
+                         [](const auto &lhs, const auto &rhs) { return lhs.first->id < rhs.first->id; });
+        for (const auto &[input, observer] : inputs) {
+            const Seen &seen = observer->known;
+            // GUESS: an input that is stale and not evaluated yet counts as unchanged.
+            const uint64_t before = seen.update == entry->update ? seen.previousGeneration : seen.generation;
+            frame.inputs.push_back(observer->readAs);
+            frame.changed.push_back(before != input->generation);
         }
         result.push_back(std::move(frame));
     }
@@ -850,7 +981,8 @@ void OAGAttributesInvalidateSubgraph(OAGSubgraphRef subgraph) {
 namespace {
 // Called with attributeLock held. Records what a read of `attribute` would: an input of `owner` in its source and in
 // the dependencies on the way there. With `reading` it is an input of that evaluation, else one whatever the rule reads.
-void add_input_locked(OAGAttribute attribute, OAGAttribute owner, OAGAttribute readAs, const StoredAttribute *reading) {
+void add_input_locked(OAGAttribute attribute, StoredAttribute *owner, OAGAttribute readAs,
+                      const StoredAttribute *reading) {
     auto *entry = findAttribute(attribute);
     while (entry != nullptr) {
         if (entry->storage == nullptr && entry->dependency != OAGAttributeNil) {
@@ -876,7 +1008,7 @@ void OAGGraphAddInput(OAGAttribute attribute1, OAGAttribute attribute2, OAGInput
     // The rule depends on the input even if it never reads it (an explicit input is a signal): a change of the
     // input makes the rule stale like a read dependency does.
     pthread_mutex_lock(&attributeLock);
-    if (findAttribute(attribute1) != nullptr) add_input_locked(attribute2, attribute1, attribute2, nullptr);
+    if (auto *owner = findAttribute(attribute1); owner != nullptr) add_input_locked(attribute2, owner, attribute2, nullptr);
     unlock_attributes();
 }
 
@@ -886,17 +1018,13 @@ namespace {
 // with OAGGraphAddInput.
 std::vector<StoredAttribute *> search_order_locked(OAGAttribute start, OAGSearchOptions options) {
     std::vector<StoredAttribute *> entries;
-    std::unordered_map<OAGAttribute, StoredAttribute *> index;
-    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-        entries.push_back(entry);
-        index.emplace(entry->id, entry);
-    }
+    for (auto *entry = attributes; entry != nullptr; entry = entry->next) entries.push_back(entry);
     // The list is newest first; visit neighbors in creation order.
     std::reverse(entries.begin(), entries.end());
-    const auto resolve = [&index](OAGAttribute id) -> StoredAttribute * {
-        for (auto it = index.find(id); it != index.end(); it = index.find(it->second->parent)) {
-            if (it->second->subgraphInvalid) return nullptr;
-            if (it->second->parent == OAGAttributeNil) return it->second;
+    const auto resolve = [](OAGAttribute id) -> StoredAttribute * {
+        for (auto *entry = findAttribute(id); entry != nullptr; entry = findAttribute(entry->parent)) {
+            if (entry->subgraphInvalid) return nullptr;
+            if (entry->parent == OAGAttributeNil) return entry;
         }
         return nullptr;
     };
@@ -1126,9 +1254,7 @@ OAGAttribute create_attribute(long index, const void *body, const void *value, O
         entry->evaluated = true;
     }
     pthread_mutex_lock(&attributeLock);
-    entry->id = nextAttributeID;
-    nextAttributeID += 4;
-    link_attribute_locked(entry);
+    registerAttribute(entry);
     adopt_locked(entry, subgraph);
     const OAGAttribute id = entry->id;
     // Before the unlock, so that a destruction cannot come first.
@@ -1166,8 +1292,19 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
     auto *entry = findAttribute(attribute);
     // Identifiers are multiples of four and never reused, so an allocated one that is missing was destroyed.
     // A rule that was destroyed before it produced a value can never produce one, so it reads like a missing one.
+    if (entry == nullptr && !weak) {
+        if (const auto left = leftValues.find(attribute); left != leftValues.end()) {
+            const auto [leftType, storage] = left->second;
+            const auto *requested = reinterpret_cast<const OAG::swift::metadata *>(type);
+            const bool fits = requested != nullptr && (leftType == requested ||
+                requested->getValueWitnesses()->getStride() <= leftType->getValueWitnesses()->getStride());
+            unlock_attributes();
+            return {fits ? storage : nullptr, static_cast<OAGChangedValueFlags>(0)};
+        }
+    }
     const bool destroyed = entry != nullptr ? entry->selfDestroyed && !entry->hasValue
-                                            : attribute != 0 && attribute % 4 == 0 && attribute < nextAttributeID;
+                                            : attribute != 0 && attribute % kAttributeIDStride == 0 &&
+                                                  attribute / kAttributeIDStride < attributeTable.size();
     if (!weak && destroyed) {
         unlock_attributes();
         OAG::precondition_failure("reading destroyed attribute %u", static_cast<uint32_t>(attribute));
@@ -1253,6 +1390,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
             entry->evaluated = true;
             entry->cancelledUpdate = 0;
             entry->bodyModified = false;
+            drop_given_up_inputs(entry);
         }
         const bool changed = entry->generation != generation;
         unlock_attributes();
@@ -1276,7 +1414,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         // Having no value is news to a recorded recorder too.
         if (auto *owner = findAttribute(recorder); owner != nullptr) {
             for (auto *observer = entry->observers; observer != nullptr; observer = observer->next) {
-                if (observer->owner == recorder && observer->readAs == readAs) observer->handed = owner->update;
+                if (observer->owner == recorder && observer->key == read_key(readAs)) observer->handed = owner->update;
             }
         }
     } else if (value != nullptr && recorder != attribute) {
@@ -1286,7 +1424,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
                 mark_stale_locked(owner);
                 invalidateObservers(owner);
             }
-            auto *observer = findOrAddObserver(entry, recorder, readAs);
+            auto *observer = findOrAddObserver(entry, owner, readAs);
             observer->handed = owner->update;
             // A recorder that is not running has not seen the value: its next evaluation must still find it changed.
             // One running on another thread counts as running here.
@@ -1312,72 +1450,72 @@ const OAGValue OAGGraphGetValue(OAGAttribute attribute, OAGValueOptions options,
 }
 
 bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type) {
-    // Assigning through an offset attribute runs deinitializers while the destination is being written.
+    // Assigning runs deinitializers, which must not destroy what is being written.
     const OAG::AttributeUse use;
     value = address_of_value(value, reinterpret_cast<const OAG::swift::metadata *>(type));
+    if (value == nullptr) return false;
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute);
-    const OAGAttribute parent = entry != nullptr ? entry->parent : OAGAttributeNil;
-    if (parent != OAGAttributeNil) {
+    const bool isPart = entry != nullptr && entry->parent != OAGAttributeNil;
+    if (isPart) {
+        // Evaluates the source, which has to have a value for a part of it to be set. Setting is not reading: a rule
+        // that sets a part does not depend on it.
         unlock_attributes();
-        const OAGValue destination = OAGAttributeReadValue(attribute, 0, type, true);
-        if (destination.value == nullptr || value == nullptr) return false;
-        if (is_equal_value(destination.value, value, type)) return false;
-        auto *metadata = reinterpret_cast<const OAG::swift::metadata *>(type);
-        metadata->vw_assignWithCopy(
-            reinterpret_cast<swift::OpaqueValue *>(const_cast<void *>(destination.value)),
-            reinterpret_cast<swift::OpaqueValue *>(const_cast<void *>(value)));
-        if (OAG::trace::active()) {
-            pthread_mutex_lock(&attributeLock);
-            const auto *resolved = resolve_locked(attribute);
-            const OAG::Graph *data = resolved != nullptr ? resolved->data : nullptr;
-            unlock_attributes();
-            if (data != nullptr) OAG::trace::emit(data, &OAGTrace::set_value, attribute);
-        }
-        return true;
+        if (get_value(attribute, attribute, OAGAttributeNil, 0, type, true).value == nullptr) return false;
+        pthread_mutex_lock(&attributeLock);
     }
-    if (entry == nullptr || reinterpret_cast<OAGTypeID>(entry->type) != type || value == nullptr) {
+    ValuePlace place = find_value_place(attribute);
+    auto *owner = place.owner;
+    if (owner == nullptr || (isPart ? !owner->hasValue : reinterpret_cast<OAGTypeID>(owner->type) != type)) {
         unlock_attributes();
         return false;
     }
-    const OAG::Graph *data = entry->data;
-    auto *destination = reinterpret_cast<swift::OpaqueValue *>(entry->storage);
-    auto *source = reinterpret_cast<swift::OpaqueValue *>(const_cast<void *>(value));
+    const OAG::Graph *data = owner->data;
     // Not an assignment from elsewhere, which marks every observer.
-    const bool stored = entry->updating && updatingAttribute == attribute;
+    const bool stored = !isPart && owner->updating && updatingAttribute == attribute;
     // A cancelled rule leaves its old value in place.
-    if (stored && entry->cancelledUpdate == entry->update && entry->hadValue && entry->hasValue) {
+    if (stored && owner->cancelledUpdate == owner->update && owner->hadValue && owner->hasValue) {
         unlock_attributes();
         return false;
     }
-    if (entry->hasValue && source == destination) {
-        count_change_locked(entry);
-        invalidateObservers(entry, stored);
+    if (owner->hasValue && value == place.address) {
+        count_change_locked(owner);
+        invalidateObservers(owner, stored);
         unlock_attributes();
         OAG::trace::emit(data, &OAGTrace::set_value, attribute);
         return true;
     }
+    auto *metadata = reinterpret_cast<const OAG::swift::metadata *>(type);
     // The output of a running rule always counts as a change.
-    if (entry->hasValue && !entry->updating) {
+    if (owner->hasValue && !owner->updating) {
         // An == can use the graph, also to change this attribute: compare a copy without the lock.
-        TakenValue current = copy_value_locked(entry);
-        const uint64_t generation = entry->generation;
+        TakenValue current = copy_value(metadata, place.address);
+        const uint64_t generation = owner->generation;
         unlock_attributes();
         const bool isEqual = is_equal_value(current.buffer, value, type);
         current.destroy();
         pthread_mutex_lock(&attributeLock);
-        entry = findAttribute(attribute);
-        if (entry == nullptr || (isEqual && entry->hasValue && entry->generation == generation)) {
+        place = find_value_place(attribute);
+        // The value can be gone, or the attribute can have another source now.
+        if (place.owner != owner || (isPart && !owner->hasValue)) {
+            unlock_attributes();
+            return false;
+        }
+        if (isEqual && owner->hasValue && owner->generation == generation) {
+            keep_set_value(owner);
             unlock_attributes();
             return false;
         }
     }
     // Assigning is taking the old value out, copying the new one in and destroying the old one after the unlock.
-    TakenValue replaced = take_value_locked(entry);
-    entry->type->vw_initializeWithCopy(destination, source);
-    entry->hasValue = true;
-    count_change_locked(entry);
-    invalidateObservers(entry, stored);
+    TakenValue replaced;
+    if (owner->hasValue) replaced = take_value(metadata, place.address);
+    metadata->vw_initializeWithCopy(reinterpret_cast<swift::OpaqueValue *>(place.address),
+                                    reinterpret_cast<swift::OpaqueValue *>(const_cast<void *>(value)));
+    owner->hasValue = true;
+    keep_set_value(owner);
+    count_change_locked(owner);
+    invalidateObservers(owner, stored);
     unlock_attributes();
     OAG::trace::emit(data, &OAGTrace::set_value, attribute);
     replaced.destroy();
@@ -1400,7 +1538,7 @@ void OAGGraphRegisterDependency(OAGAttribute attribute) {
     const OAG::AttributeUse use;
     OAGGraphUpdateValue(attribute);
     pthread_mutex_lock(&attributeLock);
-    if (auto *owner = findAttribute(reader)) add_input_locked(attribute, reader, attribute, owner);
+    if (auto *owner = findAttribute(reader)) add_input_locked(attribute, owner, attribute, owner);
     unlock_attributes();
 }
 
@@ -1678,35 +1816,35 @@ void OAGGraphWithUpdate(
 
 namespace {
 // Called with attributeLock held. The inputs of `owner` that OAGGraphAnyInputsChanged asks about.
-std::vector<std::pair<StoredAttribute *, ObservedGeneration *>> inputs_locked(OAGAttribute owner,
-                                                                              const OAGAttribute *excluded,
+std::vector<std::pair<StoredAttribute *, ObservedGeneration *>> inputs_locked(const StoredAttribute *owner,
+                                                                              const OAGAttribute *excluded_inputs,
                                                                               size_t count) {
+    std::vector<ReadKey> excluded;
+    for (size_t index = 0; index < count; ++index) excluded.push_back(read_key(excluded_inputs[index]));
     std::vector<std::pair<StoredAttribute *, ObservedGeneration *>> inputs;
-    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+    for (const auto &[entry, observer] : owner->inputs) {
         if (entry->subgraphInvalid) continue;
-        for (auto *observer = entry->observers; observer != nullptr; observer = observer->next) {
-            if (observer->owner != owner) continue;
-            if (std::find(excluded, excluded + count, observer->readAs) != excluded + count) continue;
-            inputs.emplace_back(entry, observer);
-        }
+        if (std::find(excluded.begin(), excluded.end(), observer->key) != excluded.end()) continue;
+        inputs.emplace_back(entry, observer);
     }
     return inputs;
 }
 }
 
-// The inputs are all the rule ever read and those of OAGGraphAddInput: a rule whose inputs did not change may skip its
-// reads, and still has to hear of the next change. An input it gave up therefore reports each change once.
+// The inputs are those the rule read and those of OAGGraphAddInput: a rule whose inputs did not change may skip its
+// reads, and still has to hear of the next change. drop_given_up_inputs has the exception.
 bool OAGGraphAnyInputsChanged(const OAGAttribute *excluded_inputs, size_t count) {
     // Keeps the attributes across the evaluations below.
     const OAG::AttributeUse use;
     const OAGAttribute rule = updatingAttribute;
     std::vector<std::pair<OAGAttribute, OAGTypeID>> stale;
     pthread_mutex_lock(&attributeLock);
-    if (findAttribute(rule) == nullptr) {
+    auto *owner = findAttribute(rule);
+    if (owner == nullptr) {
         unlock_attributes();
         return false;
     }
-    for (const auto &[entry, observer] : inputs_locked(rule, excluded_inputs, count)) {
+    for (const auto &[entry, observer] : inputs_locked(owner, excluded_inputs, count)) {
         stale.emplace_back(entry->id, reinterpret_cast<OAGTypeID>(entry->type));
     }
     unlock_attributes();
@@ -1717,9 +1855,12 @@ bool OAGGraphAnyInputsChanged(const OAGAttribute *excluded_inputs, size_t count)
     }
     bool changed = false;
     pthread_mutex_lock(&attributeLock);
-    auto *owner = findAttribute(rule);
-    for (const auto &[entry, observer] : inputs_locked(rule, excluded_inputs, count)) {
-        changed |= observer->known.observe(entry->generation, owner->update);
+    // The use keeps `owner`.
+    for (const auto &[entry, observer] : inputs_locked(owner, excluded_inputs, count)) {
+        if (observer->known.observe(entry->generation, owner->update)) {
+            observer->heard = owner->update;
+            changed = true;
+        }
     }
     unlock_attributes();
     return changed;
