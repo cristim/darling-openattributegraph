@@ -399,10 +399,13 @@ std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraph
     return result;
 }
 
-void OAGAttributesInvalidateSubgraph(OAGSubgraphRef subgraph) {
+// One pass over the attributes, however many subgraphs go.
+void OAGAttributesInvalidateSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs) {
+    if (subgraphs.empty()) return;
+    const std::unordered_set<OAGSubgraphRef> doomed(subgraphs.begin(), subgraphs.end());
     pthread_mutex_lock(&attributeLock);
     for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-        if (entry->subgraph == subgraph) entry->subgraphInvalid = true;
+        if (doomed.count(entry->subgraph) != 0) entry->subgraphInvalid = true;
     }
     pthread_mutex_unlock(&attributeLock);
 }
