@@ -45,7 +45,7 @@ extension Metadata: Swift.Hashable, Swift.CustomStringConvertible {
         #if canImport(ObjectiveC)
         __OAGTypeDescription(self) as NSString as String
         #else
-        fatalError("Unimplemented")
+        unsafeBitCast(__OAGTypeDescription(self), to: NSString.self) as String
         #endif
     }
 
