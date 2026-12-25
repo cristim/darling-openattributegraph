@@ -440,11 +440,15 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
     walk_observers(std::move(stale));
 }
 
-// Called without attributeLock. Tells the host of `graph` about an attribute invalidated outside an update.
-void notify_invalidation(OAGGraphRef graph, OAGAttribute attribute) {
-    if (graph != nullptr && !graph->context.isInvalid() && updatingAttribute == OAGAttributeNil) {
-        graph->context.notify_invalidation(attribute);
-    }
+// Called without attributeLock. Tells the host about an attribute invalidated outside an update. The graph is looked
+// up only now: a deinitializer may have released it, which clears the pointer.
+void notify_invalidation(OAGAttribute attribute) {
+    if (updatingAttribute != OAGAttributeNil) return;
+    pthread_mutex_lock(&attributeLock);
+    const auto *entry = resolve_locked(attribute);
+    const OAGGraphRef graph = entry != nullptr ? entry->graph : nullptr;
+    pthread_mutex_unlock(&attributeLock);
+    if (graph != nullptr && !graph->context.isInvalid()) graph->context.notify_invalidation(attribute);
 }
 
 OAGAttribute create_offset_attribute(OAGAttribute attribute, uint64_t offset, std::optional<uint64_t> size,
@@ -544,6 +548,15 @@ void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph) {
     pthread_mutex_unlock(&attributeLock);
 }
 
+// Called while the graph is released. Its attributes may outlive it and must not keep the pointer.
+void OAGAttributesForgetGraph(OAGGraphRef graph) {
+    pthread_mutex_lock(&attributeLock);
+    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+        if (entry->graph == graph) entry->graph = nullptr;
+    }
+    pthread_mutex_unlock(&attributeLock);
+}
+
 OAGTypeID OAGAttributeValueType(OAGAttribute attribute) {
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute);
@@ -601,10 +614,9 @@ void OAGGraphMutateAttribute(OAGAttribute attribute,
     if (invalidating) {
         pthread_mutex_lock(&attributeLock);
         TakenValue taken = invalidate_value_locked(entry);
-        const OAGGraphRef graph = entry->graph;
         pthread_mutex_unlock(&attributeLock);
         taken.destroy();
-        notify_invalidation(graph, attribute);
+        notify_invalidation(attribute);
     }
 }
 
@@ -632,7 +644,7 @@ OAGAttribute OAGGraphGetIndirectAttribute(OAGAttribute attribute) {
 }
 
 void OAGGraphSetIndirectAttribute(OAGAttribute attribute1, OAGAttribute attribute2) {
-    OAGGraphRef graph = nullptr;
+    bool changed = false;
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute1);
     if (entry != nullptr && entry->storage == nullptr) {
@@ -642,12 +654,11 @@ void OAGGraphSetIndirectAttribute(OAGAttribute attribute1, OAGAttribute attribut
         // A source that reads through the attribute itself would never end.
         if (source != entry->parent && !reads_through_locked(source, attribute1)) {
             set_source_locked(entry, source);
-            auto *resolved = resolve_locked(attribute1);
-            graph = resolved != nullptr ? resolved->graph : nullptr;
+            changed = true;
         }
     }
     pthread_mutex_unlock(&attributeLock);
-    notify_invalidation(graph, attribute1);
+    if (changed) notify_invalidation(attribute1);
 }
 
 namespace {
@@ -942,12 +953,11 @@ void OAGGraphInvalidateValue(OAGAttribute attribute) {
         pthread_mutex_unlock(&attributeLock);
         return;
     }
-    const OAGGraphRef graph = entry->graph;
     const OAGAttribute invalidated = entry->id;
     TakenValue taken = invalidate_value_locked(entry);
     pthread_mutex_unlock(&attributeLock);
     taken.destroy();
-    notify_invalidation(graph, invalidated);
+    notify_invalidation(invalidated);
 }
 
 void OAGGraphVerifyType(OAGAttribute attribute, OAGTypeID type) {

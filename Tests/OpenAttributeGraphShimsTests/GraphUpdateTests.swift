@@ -26,6 +26,27 @@ private struct PairRule: Rule {
     }
 }
 
+// The only strong reference to a graph, which a test drops.
+private final class Host {
+    var graph: Graph? = Graph()
+}
+
+private final class Releaser {
+    let host: Host
+
+    init(host: Host) { self.host = host }
+
+    deinit { host.graph = nil }
+}
+
+private struct ReleasingRule: Rule {
+    typealias Value = Releaser
+
+    let host: Host
+
+    var value: Releaser { Releaser(host: host) }
+}
+
 @MainActor
 @Suite(.enabled(if: attributeGraphVendor == .oag))
 struct GraphUpdateTests {
@@ -73,6 +94,38 @@ struct GraphUpdateTests {
             source.validate()
             IndirectAttribute(source: source).projectedValue.validate()
         }
+    }
+
+    // What would be told of these is gone with the graph. The address sanitizer sees a use of it.
+    @Test
+    func aReleasedGraphIsToldNothing() {
+        let host = Host()
+        let subgraph = Subgraph(graph: host.graph!)
+        subgraph.apply {
+            let source = Attribute(value: 1)
+            let offset = Attribute(value: (1, 2))[offset: { .of(&$0.1) }]
+            let indirect = IndirectAttribute(source: source)
+            let second = Attribute(value: 2)
+            host.graph = nil
+            offset.invalidateValue()
+            indirect.identifier.invalidateValue()
+            indirect.source = second
+            #expect(indirect.value == 2)
+        }
+        withExtendedLifetime(subgraph) {}
+    }
+
+    @Test
+    func aDeinitializerMayReleaseTheGraphOfAnInvalidatedValue() {
+        let host = Host()
+        let subgraph = Subgraph(graph: host.graph!)
+        subgraph.apply {
+            let rule = Attribute(ReleasingRule(host: host))
+            _ = rule.value
+            rule.identifier.invalidateValue()
+            #expect(host.graph == nil)
+        }
+        withExtendedLifetime(subgraph) {}
     }
 
     #if os(Linux) || os(macOS)

@@ -9,6 +9,9 @@
 #include <new>
 #include <pthread.h>
 
+// Implemented with the attributes (OAGAttribute.cpp).
+void OAGAttributesForgetGraph(OAGGraphRef graph);
+
 OAGGraphRef OAGGraphCreate() {
     return OAGGraphCreateShared(nullptr);
 }
@@ -42,6 +45,8 @@ namespace {
 CFRuntimeClass &graph_type_id() {
     static auto dealloc = [](const void* ptr) {
         OAGGraphRef storage = (OAGGraphRef)ptr;
+        // Also for an invalidated graph: its attributes still point at it.
+        OAGAttributesForgetGraph(storage);
         if (storage->context.isInvalid()) {
             return;
         }
