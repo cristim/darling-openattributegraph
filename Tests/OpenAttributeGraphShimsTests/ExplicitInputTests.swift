@@ -84,4 +84,24 @@ struct ExplicitInputTests {
         }
         withExtendedLifetime(graph) {}
     }
+
+    @Test
+    func anAddedInputTakesTheDependencyOfItsNewSource() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let dependency = Attribute(value: 1)
+            let source = IndirectAttribute(source: Attribute(value: 1))
+            source.identifier.indirectDependency = dependency.identifier
+            let indirect = IndirectAttribute(source: Attribute(value: 1))
+            let rule = Attribute(CountingRule(log: Log()))
+            rule.addInput(indirect.identifier, token: 0)
+            #expect(rule.value == 1)
+
+            indirect.identifier.source = source.identifier
+            #expect(rule.value == 2)
+            dependency.value = 2
+            #expect(rule.value == 3)
+        }
+        withExtendedLifetime(graph) {}
+    }
 }

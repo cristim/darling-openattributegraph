@@ -507,6 +507,28 @@ void invalidateObservers(StoredAttribute *source, bool stored = false) {
     }
 }
 
+// Called with attributeLock held. Records what a read of `attribute` would: an input of `owner` in its source and in
+// the dependencies on the way there. With `reading` it is an input of that evaluation, else one whatever the rule reads.
+void add_input_locked(OAGAttribute attribute, StoredAttribute *owner, OAGAttribute readAs,
+                      const StoredAttribute *reading) {
+    StoredAttribute *entry;
+    for (;; attribute = parent_of_locked(attribute).first) {
+        entry = findAttribute(attribute);
+        if (entry != nullptr && entry->storage == nullptr && entry->dependency != OAGAttributeNil) {
+            add_input_locked(entry->dependency, owner, readAs, reading);
+        }
+        if (parent_of_locked(attribute).first == OAGAttributeNil) break;
+    }
+    if (entry == nullptr) return;
+    auto *observer = findOrAddObserver(entry, owner, readAs);
+    if (reading == nullptr) {
+        observer->explicitInput = true;
+        return;
+    }
+    observer->handed = reading->update;
+    observer->known.observe(entry->generation, reading->update);
+}
+
 // Called with attributeLock held. Gives an indirect attribute another source: the rules that read through it are
 // stale, and what they read counts as changed.
 void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
@@ -552,6 +574,8 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
                 invalidateObservers(rule);
             }
         }
+        // The new source may bring dependencies, which an added input needs: no read of the owner records them.
+        if (observer->explicitInput) add_input_locked(indirect->parent, owner, observer->readAs, nullptr);
         delete observer;
     }
 }
@@ -1097,30 +1121,6 @@ void OAGAttributesInvalidateSubgraph(OAGSubgraphRef subgraph) {
         destructionPending = true;
     }
     unlock_attributes();
-}
-
-namespace {
-// Called with attributeLock held. Records what a read of `attribute` would: an input of `owner` in its source and in
-// the dependencies on the way there. With `reading` it is an input of that evaluation, else one whatever the rule reads.
-void add_input_locked(OAGAttribute attribute, StoredAttribute *owner, OAGAttribute readAs,
-                      const StoredAttribute *reading) {
-    StoredAttribute *entry;
-    for (;; attribute = parent_of_locked(attribute).first) {
-        entry = findAttribute(attribute);
-        if (entry != nullptr && entry->storage == nullptr && entry->dependency != OAGAttributeNil) {
-            add_input_locked(entry->dependency, owner, readAs, reading);
-        }
-        if (parent_of_locked(attribute).first == OAGAttributeNil) break;
-    }
-    if (entry == nullptr) return;
-    auto *observer = findOrAddObserver(entry, owner, readAs);
-    if (reading == nullptr) {
-        observer->explicitInput = true;
-        return;
-    }
-    observer->handed = reading->update;
-    observer->known.observe(entry->generation, reading->update);
-}
 }
 
 void OAGGraphAddInput(OAGAttribute attribute1, OAGAttribute attribute2, OAGInputOptions options, long token) {
