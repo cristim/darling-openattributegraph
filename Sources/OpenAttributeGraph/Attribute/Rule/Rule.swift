@@ -149,10 +149,9 @@ extension Rule where Self: Hashable {
             options,
             owner ?? .nil,
             &flags
-        ) { context in
+        ) { _ in
             // Only called when no attribute exists for an equal body yet.
-            Graph.typeIndex(
-                ctx: context,
+            Graph.retainedTypeIndex(
                 body: Self.self,
                 valueType: Metadata(Value.self),
                 flags: Self.flags,
@@ -172,5 +171,5 @@ private func OAGGraphReadCachedAttribute(
     _ options: OAGCachedValueOptions,
     _ owner: AnyAttribute,
     _ changedValueFlags: UnsafeMutablePointer<OAGChangedValueFlags>,
-    _ makeIndex: (GraphContext) -> Int
+    _ makeIndex: (GraphContext?) -> Int
 ) -> UnsafeRawPointer

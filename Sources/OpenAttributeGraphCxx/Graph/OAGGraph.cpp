@@ -13,6 +13,7 @@
 
 // Implemented with the subgraphs (OAGSubgraph.cpp).
 void OAGSubgraphsInvalidateContext(OAGUniqueID contextID);
+void OAGSubgraphsForgetGraph(OAGUniqueID contextID);
 // Implemented with the attributes (OAGAttribute.cpp).
 void OAGAttributesForgetGraph(OAGGraphRef graph, bool released);
 
@@ -54,6 +55,8 @@ namespace {
 CFRuntimeClass &graph_type_id() {
     static auto dealloc = [](const void* ptr) {
         OAGGraphRef storage = (OAGGraphRef)ptr;
+        // Before any value is destroyed: a deinitializer may create an attribute in a subgraph that lives on.
+        OAGSubgraphsForgetGraph(storage->context.get_id());
         // Also for an invalidated graph: values of attributes created in its subgraphs afterwards are kept for it.
         OAGAttributesForgetGraph(storage, true);
         // The deinitializer of a value may have invalidated it.

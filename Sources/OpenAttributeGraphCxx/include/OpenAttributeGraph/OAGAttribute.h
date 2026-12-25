@@ -180,7 +180,7 @@ OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 const void * OAGGraphReadCachedAttribute(long hashValue, OAGTypeID bodyType, const void *bodyPointer, OAGTypeID valueType, OAGCachedValueOptions options, OAGAttribute attribute,
     OAGChangedValueFlags *changedValueFlags,
-    long (* makeIndex)(const void * _Nullable context OAG_SWIFT_CONTEXT, OAGGraphContextRef graphContext) OAG_SWIFT_CC(swift),
+    long (* makeIndex)(const void * _Nullable context OAG_SWIFT_CONTEXT, OAGGraphContextRef _Nullable graphContext) OAG_SWIFT_CC(swift),
     const void * _Nullable context);
 
 OAG_EXPORT

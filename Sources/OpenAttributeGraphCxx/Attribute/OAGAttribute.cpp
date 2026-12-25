@@ -37,6 +37,7 @@ extern "C" const void *OAGSwiftMainThreadHandlerGraph();
 extern "C" void OAGSwiftRunOnMainThread(void (*function)(const void *context), const void *context);
 // Implemented with the subgraphs (OAGSubgraph.cpp).
 bool OAGSubgraphIsInvalidated(OAGSubgraphRef subgraph);
+OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph, OAG::Graph **data);
 
 namespace {
 thread_local OAGAttribute updatingAttribute = OAGAttributeNil;
@@ -1368,16 +1369,10 @@ OAGAttribute create_attribute(long index, const void *body, const void *value, O
                                          reinterpret_cast<swift::OpaqueValue *>(const_cast<void *>(body)));
     }
     if (isRule) OAGSwiftRetainRuleType(index);
-    OAGGraphRef graph = OAGSubgraphGetGraph(subgraph);
     auto *entry = new StoredAttribute{0, type, storage, value != nullptr, isRule ? index : 0,
                                       bodyStorage, bodyType, false, isRule && bodyStorage != nullptr,
                                       OAGAttributeNil, OAGAttributeNil, 0,
-                                      value != nullptr ? 1u : 0u, nullptr, subgraph, graph, nullptr};
-    entry->data = graph != nullptr ? &graph->context.get_graph() : nullptr;
-    if (entry->data != nullptr) {
-        ++entry->data->nodes;
-        ++entry->data->createdNodes;
-    }
+                                      value != nullptr ? 1u : 0u, nullptr, subgraph, nullptr, nullptr};
     entry->external = isRule && (OAGSwiftRuleFlags(index) & OAGAttributeTypeFlagsExternal) != 0;
     // Its value comes from outside: only a read without a value, or an invalidation, runs its body.
     if (entry->external) {
@@ -1385,6 +1380,14 @@ OAGAttribute create_attribute(long index, const void *body, const void *value, O
         entry->evaluated = true;
     }
     pthread_mutex_lock(&attributeLock);
+    // Under the lock: a release of the graph marks the subgraph first, or finds the attribute afterwards.
+    entry->graph = OAGSubgraphFindGraph(subgraph, &entry->data);
+    // Without a graph it is like one whose graph was released after it was made.
+    entry->graphDestroyed = entry->graph == nullptr;
+    if (entry->data != nullptr) {
+        ++entry->data->nodes;
+        ++entry->data->createdNodes;
+    }
     registerAttribute(entry);
     adopt_locked(entry, subgraph);
     const OAGAttribute id = entry->id;
@@ -1881,7 +1884,7 @@ OAGValue read_cached_attribute(OAGAttribute attribute, OAGAttribute owner, OAGTy
 // GUESS: the options change nothing, and the flags are those of a read of the cached attribute.
 const void * OAGGraphReadCachedAttribute(long hashValue, OAGTypeID bodyType, const void *bodyPointer, OAGTypeID valueType, OAGCachedValueOptions options, OAGAttribute attribute,
     OAGChangedValueFlags *changedValueFlags,
-    long (*makeIndex)(const void *context OAG_SWIFT_CONTEXT, OAGGraphContextRef graphContext) OAG_SWIFT_CC(swift),
+    long (*makeIndex)(const void *context OAG_SWIFT_CONTEXT, OAGGraphContextRef _Nullable graphContext) OAG_SWIFT_CC(swift),
     const void *context) {
     OAGAttributesBeginUse();
     const OAGSubgraphRef subgraph = cache_subgraph(attribute);
@@ -1889,7 +1892,9 @@ const void * OAGGraphReadCachedAttribute(long hashValue, OAGTypeID bodyType, con
     if (cached == OAGAttributeNil) {
         // Nothing would ever free it.
         if (subgraph == nullptr) OAG::precondition_failure("no subgraph for a cached attribute");
-        const long index = makeIndex(context, OAGGraphGetGraphContext(OAGSubgraphGetGraph(subgraph)));
+        OAG::Graph *data;
+        const OAGGraphRef graph = OAGSubgraphFindGraph(subgraph, &data);
+        const long index = makeIndex(context, graph != nullptr ? OAGGraphGetGraphContext(graph) : nullptr);
         // The subgraph chosen here owns it, not the rule that happens to read first.
         const void *previousSubgraph = std::exchange(updatingSubgraph, nullptr);
         cached = create_attribute(index, bodyPointer, nullptr, subgraph);
