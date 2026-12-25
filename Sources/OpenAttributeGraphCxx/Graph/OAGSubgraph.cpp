@@ -21,7 +21,7 @@
 // Implemented with the attributes (OAGAttribute.cpp).
 std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs, OAGAttributeFlags flags,
                                                    bool onlyDirty);
-void OAGAttributesInvalidateSubgraph(OAGSubgraphRef subgraph);
+void OAGAttributesInvalidateSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs);
 void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph);
 
 extern "C" void *swift_retain(void *object);
@@ -182,8 +182,8 @@ void invalidate_subtrees(Roots roots_locked) {
     }
     pthread_mutex_unlock(&linksLock);
     OAGTreeForgetSubgraphs(doomed);
+    OAGAttributesInvalidateSubgraphs(doomed);
     for (OAGSubgraphRef subgraph : doomed) {
-        OAGAttributesInvalidateSubgraph(subgraph);
         if (subgraph->subgraph != nullptr) subgraph->subgraph->setInvalid(true);
     }
     // Only now: a callback may release any of them.
