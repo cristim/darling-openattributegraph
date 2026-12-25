@@ -169,6 +169,16 @@ private struct SwitchedRule: StatefulRule {
     }
 }
 
+/// Declared as in the library: with optimization the C declaration and that one end up in one module, and a call through
+/// the C one then passes wrong arguments.
+@_silgen_name("OAGGraphGetInputValue")
+private func inputValue<Value>(
+    _ attribute: AnyAttribute,
+    input: AnyAttribute,
+    options: OAGValueOptions,
+    type: Value.Type
+) -> OAGValue
+
 private struct SilentRule: StatefulRule {
     typealias Value = Int
 
@@ -612,7 +622,7 @@ struct ReadRecorderTests {
             let borrower = Attribute(BodyRule {
                 _ = lender.value
                 // The context's subscripts cannot express a read that may find no value.
-                _ = __OAGGraphGetInputValue(lender.identifier, input.identifier, [], Metadata(Int.self))
+                _ = inputValue(lender.identifier, input: input.identifier, options: [], type: Int.self)
                 return 0
             })
             #expect(borrower.value == 0)
