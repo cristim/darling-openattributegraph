@@ -12,7 +12,7 @@
 #include <pthread.h>
 
 // Implemented with the subgraphs (OAGSubgraph.cpp).
-void OAGSubgraphsInvalidateContext(OAGGraphContextRef context);
+void OAGSubgraphsInvalidateContext(OAGUniqueID contextID);
 // Implemented with the attributes (OAGAttribute.cpp).
 void OAGAttributesForgetGraph(OAGGraphRef graph, bool released);
 
@@ -137,7 +137,7 @@ void OAGGraphInvalidate(OAGGraphRef graph) {
     if (graph->context.isInvalid()) {
         return;
     }
-    OAGSubgraphsInvalidateContext(OAGGraphGetGraphContext(graph));
+    OAGSubgraphsInvalidateContext(graph->context.get_id());
     // An observer may have invalidated the graph already.
     if (graph->context.isInvalid()) {
         return;

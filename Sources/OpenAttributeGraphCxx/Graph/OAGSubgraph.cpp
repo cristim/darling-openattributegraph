@@ -35,6 +35,8 @@ struct SubgraphLinks {
     std::vector<OAGSubgraphRef> parents;
     std::vector<uint8_t> childTags;
     bool invalid = false;
+    // Of the graph context it was created in. The address of a context can be reused, this cannot.
+    OAGUniqueID contextID = 0;
     // Set and read by the owner of the subgraph only.
     uint32_t index = 0;
     // Never freed, unlike the graph object it was created with.
@@ -148,15 +150,17 @@ bool is_listed(OAGSubgraphRef subgraph, bool invalid) {
     return listed;
 }
 
-// Marks the subgraph and the subgraphs below it invalid and detaches them. Safe to call for a subgraph that is gone.
-void invalidate_subtree(OAGSubgraphRef root) {
+// Marks the subgraphs that `roots_locked` names and those below them invalid and detaches them. It is called with
+// linksLock held, which is kept until all are marked. Safe for a subgraph that is gone.
+template <typename Roots>
+void invalidate_subtrees(Roots roots_locked) {
     // Attributes are destroyed once the whole subtree is marked.
     const OAG::AttributeUse use;
     std::vector<OAGSubgraphRef> doomed;
     std::vector<const OAG::Graph *> doomedGraphs;
     std::vector<OAGObserverID> due;
     pthread_mutex_lock(&linksLock);
-    std::vector<OAGSubgraphRef> pending{root};
+    std::vector<OAGSubgraphRef> pending = roots_locked();
     while (!pending.empty()) {
         OAGSubgraphRef subgraph = pending.back();
         pending.pop_back();
@@ -192,6 +196,10 @@ void invalidate_subtree(OAGSubgraphRef root) {
     }
     // By identifier: an observer may remove others, or release a subgraph of the list.
     for (OAGObserverID observerID : due) end_observer(observerID, true);
+}
+
+void invalidate_subtree(OAGSubgraphRef root) {
+    invalidate_subtrees([root] { return std::vector<OAGSubgraphRef>{root}; });
 }
 }
 
@@ -259,14 +267,14 @@ void OAG::trace::replay_subgraphs(const Graph *graph) {
 }
 
 // The subgraphs of a graph context leave with it.
-void OAGSubgraphsInvalidateContext(OAGGraphContextRef context) {
-    std::vector<OAGSubgraphRef> roots;
-    pthread_mutex_lock(&linksLock);
-    for (const auto &[subgraph, link] : links) {
-        if (!link.invalid && subgraph->subgraph->get_context() == context) roots.push_back(subgraph);
-    }
-    pthread_mutex_unlock(&linksLock);
-    for (OAGSubgraphRef subgraph : roots) invalidate_subtree(subgraph);
+void OAGSubgraphsInvalidateContext(OAGUniqueID contextID) {
+    invalidate_subtrees([contextID] {
+        std::vector<OAGSubgraphRef> roots;
+        for (const auto &[subgraph, link] : links) {
+            if (!link.invalid && link.contextID == contextID) roots.push_back(subgraph);
+        }
+        return roots;
+    });
 }
 
 // Takes linksLock, which may be done with attributeLock held and never the other way round.
@@ -303,6 +311,7 @@ OAGSubgraphRef OAGSubgraphCreate2(OAGGraphRef cf_graph, OAGAttribute attribute) 
     cf_subgrah->subgraph = new OAG::Subgraph((OAG::SubgraphObject *)cf_subgrah, context, attribute);
     pthread_mutex_lock(&linksLock);
     links[cf_subgrah].graph = &context.get_graph();
+    links[cf_subgrah].contextID = context.get_id();
     ++context.get_graph().subgraphs;
     ++context.get_graph().createdSubgraphs;
     pthread_mutex_unlock(&linksLock);
