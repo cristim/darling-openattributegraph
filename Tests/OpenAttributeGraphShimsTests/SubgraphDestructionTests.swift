@@ -789,6 +789,72 @@ struct SubgraphDestructionTests {
         #expect(runs == before + 1)
     }
 
+    @Test
+    func aDestroyedOffsetOrIndirectAttributeReadsItsLiveSource() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let part = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        let indirect = doomed.apply { IndirectAttribute(source: part) }
+        var changes: [Bool] = []
+        let reader = live.apply {
+            Attribute(Reading {
+                let (value, changed) = part.changedValue()
+                changes.append(changed)
+                return value
+            })
+        }
+        #expect(reader.value == 1)
+        doomed.invalidate()
+        reader.invalidateValue()
+        #expect(reader.value == 1)
+        whole.value = Pair(first: 2, second: Token())
+        #expect(reader.value == 2)
+        #expect(changes == [true, false, true])
+        #expect(indirect.value == 2)
+        #expect(AnyWeakAttribute(part.identifier).attribute == nil)
+    }
+
+    @Test
+    func offsetAndIndirectAttributesReadThroughADestroyedOffset() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let gone = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        let before = live.apply { gone.unsafeOffset(at: 0, as: Int.self) }
+        let indirect = live.apply { IndirectAttribute(source: gone) }
+        let rule = live.apply { Attribute(Reading { before.value + indirect.value }) }
+        #expect(rule.value == 2)
+        doomed.invalidate()
+        let after = live.apply { gone.unsafeOffset(at: 0, as: Int.self) }
+        whole.value = Pair(first: 2, second: Token())
+        #expect(rule.value == 4)
+        #expect(after.value == 2)
+    }
+
+    @Test
+    func aDestroyedOffsetStillNamesTheMemberToExclude() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let part = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        var changes: [Bool] = []
+        let rule = live.apply {
+            Attribute(Reading {
+                changes.append(Graph.anyInputsChanged(excluding: [part.identifier]))
+                return part.value
+            })
+        }
+        #expect(rule.value == 1)
+        doomed.invalidate()
+        whole.value = Pair(first: 2, second: Token())
+        #expect(rule.value == 2)
+        #expect(changes.last == false)
+    }
+
     #if OPENATTRIBUTEGRAPH_TEST_HOOKS
     @Test
     func aDestroyedReaderStopsObservingItsInput() {
