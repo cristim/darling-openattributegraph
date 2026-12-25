@@ -305,6 +305,12 @@ void invalidateObservers(StoredAttribute *source) {
     }
 }
 
+// Called with attributeLock held. True if the next read of the attribute runs its rule.
+bool is_stale_locked(const StoredAttribute *entry) {
+    return (!entry->hasValue || entry->needsEvaluation) && entry->ruleIndex != 0 && entry->body != nullptr &&
+        !entry->updating;
+}
+
 // Called with attributeLock held. A rule gives up its value and produces a new one on the next read. An external
 // attribute may have nothing to produce one, so it keeps its value and counts as changed.
 TakenValue invalidate_value_locked(StoredAttribute *entry) {
@@ -725,8 +731,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGValueOptions 
         const OAGValue base = get_value(parent, readAs, options, parentType);
         return {base.value != nullptr ? static_cast<const char *>(base.value) + offset : nullptr, base.flags};
     }
-    const bool needsUpdate = entry != nullptr && (!entry->hasValue || entry->needsEvaluation) &&
-                             entry->ruleIndex != 0 && entry->body != nullptr && !entry->updating;
+    const bool needsUpdate = entry != nullptr && is_stale_locked(entry);
     const bool wasStale = needsUpdate && entry->hasValue;
     if (needsUpdate) {
         entry->updating = true;
@@ -863,9 +868,36 @@ void OAGGraphSetOutputValue(const void *value, const OAGTypeID type) {
     }
 }
 
+// The other states (pending, main references) describe parts of an update that this graph does not have.
+static OAGValueState value_state_locked(OAGAttribute attribute) {
+    StoredAttribute *entry = nullptr;
+    OAGValueState state = OAGValueStateNone;
+    // Like a read: an offset or indirect attribute has the value of its source, after its dependency has run.
+    OAGAttribute source = attribute;
+    for (;; source = parent_of_locked(source).first) {
+        entry = findAttribute(source);
+        if (entry != nullptr && entry->storage == nullptr && entry->dependency != OAGAttributeNil) {
+            const OAGValueState dependency = value_state_locked(entry->dependency);
+            if (dependency & OAGValueStateDirty) state |= dependency & (OAGValueStateDirty | OAGValueStateMainThread);
+        }
+        if (parent_of_locked(source).first == OAGAttributeNil) break;
+    }
+    if (entry != nullptr) {
+        if (is_stale_locked(entry)) state |= OAGValueStateDirty;
+        if (entry->updating) state |= OAGValueStateUpdating;
+        if (entry->hasValue) state |= OAGValueStateValueExists;
+        if (entry->ruleIndex != 0 && (OAGSwiftRuleFlags(entry->ruleIndex) & OAGAttributeTypeFlagsMainThread) != 0) {
+            state |= OAGValueStateMainThread;
+        }
+    }
+    return state;
+}
+
 OAGValueState OAGGraphGetValueState(OAGAttribute attribute) {
-    // TODO
-    return {};
+    pthread_mutex_lock(&attributeLock);
+    const OAGValueState state = value_state_locked(attribute);
+    pthread_mutex_unlock(&attributeLock);
+    return state;
 }
 
 bool OAGGraphHasValue(OAGAttribute attribute) {
@@ -882,11 +914,13 @@ bool OAGGraphHasValue(OAGAttribute attribute) {
 }
 
 void OAGGraphUpdateValue(OAGAttribute attribute) {
-    // TODO
+    // A read that records no input and hands no value out.
+    get_value(attribute, OAGAttributeNil, 0, nullptr);
 }
 
+// GUESS: nothing here can fetch a value in the background, so it is computed at once.
 void OAGGraphPrefetchValue(OAGAttribute attribute) {
-    // TODO
+    OAGGraphUpdateValue(attribute);
 }
 
 void OAGGraphInvalidateValue(OAGAttribute attribute) {
@@ -906,7 +940,15 @@ void OAGGraphInvalidateValue(OAGAttribute attribute) {
 }
 
 void OAGGraphVerifyType(OAGAttribute attribute, OAGTypeID type) {
-    // TODO
+    pthread_mutex_lock(&attributeLock);
+    auto *entry = findAttribute(attribute);
+    // An indirect attribute has the type of its source.
+    while (entry != nullptr && entry->defaultSource != OAGAttributeNil) entry = findAttribute(entry->parent);
+    // GUESS: an offset attribute records no type, so it passes with any.
+    const bool matches = entry != nullptr &&
+        (entry->parent != OAGAttributeNil || reinterpret_cast<OAGTypeID>(entry->type) == type);
+    pthread_mutex_unlock(&attributeLock);
+    if (!matches) OAG::precondition_failure("attribute %u has another type", static_cast<uint32_t>(attribute));
 }
 
 OAGGraphRef OAGGraphGetAttributeGraph(OAGAttribute attribute) {
