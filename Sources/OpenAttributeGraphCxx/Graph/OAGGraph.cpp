@@ -225,3 +225,17 @@ bool OAGGraphBeginDeferringSubgraphInvalidation(OAGGraphRef graph) {
 void OAGGraphEndDeferringSubgraphInvalidation(OAGGraphRef graph, bool was_deferring) {
     // TODO
 }
+
+#if OAG_TARGET_OS_DARWIN
+malloc_zone_t *OAGGraphExternalMallocZone(void) {
+    return malloc_default_zone();
+}
+
+malloc_zone_t *OAGGraphVMRegionMallocZone(void) {
+    return malloc_default_zone();
+}
+
+const void *OAGMallocZoneGetCurrentSwiftMetadata(void) {
+    return nullptr;
+}
+#endif
