@@ -80,8 +80,9 @@ OAG_REFINED_FOR_SWIFT
 void OAGOverrideComparisonForTypeDescriptor(void *descriptor, OAGComparisonMode mode);
 
 // GUESS: the signature. Values of the type are compared with `equals` in every mode, also as parts of other values,
-// except inside containers that are compared by their own ==, including an Optional of an Equatable type: the override
-// is ignored there. `context` is not retained. A null `equals` removes the override.
+// except where the values are not looked at: inside containers that are compared by their own ==, including an Optional
+// of an Equatable type, and, in bitwise mode, as the payload of an indirect enum case, which is compared by its box
+// reference. `context` is not retained. A null `equals` removes the override.
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 void OAGOverrideEqualityForTypeDescriptor(const void *descriptor,
