@@ -360,6 +360,10 @@ OAGAttribute OAGGraphCreateIndirectAttribute2(OAGAttribute attribute, uint64_t s
     return create_indirect_attribute(attribute, std::optional(size));
 }
 
+OAGAttribute OAGGraphCreateIndirectAttribute3(OAGAttribute attribute, uint64_t size) {
+    return create_indirect_attribute(attribute, std::optional(size));
+}
+
 OAGAttributeFlags OAGGraphGetFlags(OAGAttribute attribute) {
     const OAG::AttributeID id = OAG::AttributeID(attribute);
     id.checkIsDirect();
@@ -536,6 +540,14 @@ const void *address_of_value(const void *value, const OAG::swift::metadata *type
     if (value != nullptr || type == nullptr || type->getValueWitnesses()->getSize() != 0) return value;
     return reinterpret_cast<const void *>(static_cast<uintptr_t>(type->getValueWitnesses()->getAlignment()));
 }
+}
+
+void OAGGraphSetIndirectAttribute2(OAGAttribute attribute, OAGAttribute source) {
+    OAGGraphSetIndirectAttribute(attribute, source);
+}
+
+void OAGGraphResetIndirectAttribute(OAGAttribute attribute) {
+    OAGGraphSetIndirectAttribute(attribute, OAGAttributeNil);
 }
 
 OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * value) {
