@@ -466,7 +466,8 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
     std::vector<ObservedGeneration *> moved;
     for (auto **cursor = &before->observers; *cursor != nullptr;) {
         auto *observer = *cursor;
-        if (!reads_through_locked(observer->readAs, indirect->id)) {
+        // Not readAs: that is only the latest way the input was read, and may be destroyed.
+        if (!reads_through_locked(observer->key.attribute, indirect->id)) {
             cursor = &observer->next;
             continue;
         }
@@ -634,8 +635,8 @@ void destroy_invalidated_locked(OAGAttribute keep) {
         for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
             for (auto **cursor = &entry->observers; *cursor != nullptr;) {
                 auto *observer = *cursor;
-                // What was read through a destroyed attribute is no input any more, like a destroyed attribute itself.
-                if (removed.count(observer->owner) == 0 && removed.count(observer->readAs) == 0) {
+                // Not readAs: one record stands for every way a member was read, through surviving offsets too.
+                if (removed.count(observer->owner) == 0 && removed.count(observer->key.attribute) == 0) {
                     cursor = &observer->next;
                     continue;
                 }

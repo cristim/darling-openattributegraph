@@ -49,6 +49,12 @@ private struct Probe: StatefulRule, ObservedAttribute {
     }
 }
 
+private final class Parts {
+    var attributes: [Attribute<Int>]
+
+    init(_ attributes: [Attribute<Int>]) { self.attributes = attributes }
+}
+
 private struct UnflaggedProbe: StatefulRule {
     typealias Value = Int
 
@@ -738,6 +744,49 @@ struct SubgraphDestructionTests {
             #expect(held != nil)
         }
         #expect(held == nil)
+    }
+
+    @Test
+    func aMemberReadThroughALiveAndADestroyedOffsetStaysAnInput() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let kept = live.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        let gone = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        let parts = Parts([kept, gone])
+        let rule = live.apply { Attribute(Reading { parts.attributes.reduce(0) { $0 + $1.value } }) }
+        #expect(rule.value == 2)
+        parts.attributes = [kept]
+        doomed.invalidate()
+        whole.value = Pair(first: 5, second: Token())
+        #expect(rule.value == 5)
+    }
+
+    @Test
+    func aMemberAddedThroughALiveAndADestroyedOffsetStaysAnInput() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let kept = live.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        let gone = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        var runs = 0
+        let rule = live.apply {
+            Attribute(Reading {
+                runs += 1
+                return 0
+            })
+        }
+        _ = rule.value
+        rule.addInput(kept, token: 0)
+        rule.addInput(gone, token: 1)
+        _ = rule.value
+        let before = runs
+        doomed.invalidate()
+        whole.value = Pair(first: 5, second: Token())
+        _ = rule.value
+        #expect(runs == before + 1)
     }
 
     #if OPENATTRIBUTEGRAPH_TEST_HOOKS
