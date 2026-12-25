@@ -142,11 +142,18 @@ struct StoredAttribute {
     OAGAttributeType *typeInfo = nullptr;
     // The number of bytes an offset attribute covers, 0 if it was created without one.
     uint64_t size = 0;
+    // updateCount when the rule last became stale.
+    uint64_t staleSince = 0;
+    // The latest walks of invalidateObservers that came here and that marked this rule, which was not stale before.
+    uint64_t visitedInWalk = 0;
+    uint64_t markedInWalk = 0;
 };
 
 pthread_mutex_t attributeLock = PTHREAD_MUTEX_INITIALIZER;
 StoredAttribute *attributes = nullptr;
 uint64_t updateCount = 0;
+// updateCount when a change last could not mark a rule because that was running.
+uint64_t missedMarkAt = 0;
 // Attributes are never removed and their ids are consecutive multiples of kAttributeIDStride, so a lookup, which
 // every read and write does, is an index into this table. Slot 0 belongs to no attribute.
 constexpr uint32_t kAttributeIDStride = 4;
@@ -286,27 +293,52 @@ ObservedGeneration *findOrAddObserver(StoredAttribute *input, StoredAttribute *o
     return *cursor;
 }
 
+// Called with attributeLock held.
+void mark_stale_locked(StoredAttribute *rule) {
+    if (!rule->needsEvaluation) {
+        rule->staleSince = updateCount;
+    }
+    rule->needsEvaluation = true;
+}
+
 // Called with attributeLock held. A changed input makes every cached rule that
 // observed it stale, including rules that depend on those rules transitively.
-void walk_observers(std::vector<OAGAttribute> pending) {
-    std::unordered_set<uint64_t> visited;
+// `stored`: the source is a rule that stores its own output. It spares an observer whose latest evaluation started
+// after the source went stale and was not handed the value: that one cannot have seen the old one. Without this, a
+// rule that reads a stale input after its own evaluation, as layout rules do, is marked again. After a running rule
+// was missed, which may have passed an old value on, nothing is spared. A store misses one that way too if that one was
+// handed the old value or is behind a rule the store marks.
+void walk_observers(std::vector<StoredAttribute *> pending, const StoredAttribute *storedSource) {
+    static uint64_t walks = 0;
+    const uint64_t walk = ++walks;
     while (!pending.empty()) {
-        const OAGAttribute id = pending.back();
+        auto *input = pending.back();
         pending.pop_back();
-        if (!visited.insert(static_cast<uint64_t>(id)).second) continue;
-        auto *input = findAttribute(id);
-        if (input == nullptr) continue;
+        if (input->visitedInWalk == walk) continue;
+        input->visitedInWalk = walk;
+        const bool behindMarked = input->markedInWalk == walk;
         for (auto *observer = input->observers; observer != nullptr; observer = observer->next) {
             auto *rule = findAttribute(observer->owner);
-            if (rule == nullptr || rule->updating) continue;
-            rule->needsEvaluation = true;
-            pending.push_back(rule->id);
+            if (rule == nullptr) continue;
+            if (rule->updating) {
+                if (storedSource == nullptr || behindMarked || observer->handed == rule->update) {
+                    missedMarkAt = updateCount;
+                }
+                continue;
+            }
+            if (input == storedSource && input->staleSince > missedMarkAt && rule->update > input->staleSince &&
+                !observer->explicitInput && observer->handed != rule->update && observer->known.update != rule->update) {
+                continue;
+            }
+            if (!rule->needsEvaluation) rule->markedInWalk = walk;
+            mark_stale_locked(rule);
+            if (rule->visitedInWalk != walk) pending.push_back(rule);
         }
     }
 }
 
-void invalidateObservers(StoredAttribute *source) {
-    walk_observers({source->id});
+void invalidateObservers(StoredAttribute *source, bool stored = false) {
+    walk_observers({source}, stored ? source : nullptr);
 }
 
 // Called with attributeLock held. True if the next read of the attribute runs its rule.
@@ -319,6 +351,7 @@ bool is_stale_locked(const StoredAttribute *entry) {
 // attribute may have nothing to produce one, so it keeps its value and counts as changed.
 TakenValue invalidate_value_locked(StoredAttribute *entry) {
     TakenValue taken;
+    if (!entry->needsEvaluation) entry->staleSince = updateCount;
     if (entry->ruleIndex != 0 && !entry->external) {
         taken = take_value_locked(entry);
         entry->evaluated = false;
@@ -448,7 +481,7 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
         moved.push_back(observer);
     }
     // Walked together, so that what several of them lead to is visited once.
-    std::vector<OAGAttribute> stale;
+    std::vector<StoredAttribute *> stale;
     for (auto *observer : moved) {
         forget_input_locked(observer);
         auto *owner = findAttribute(observer->owner);
@@ -467,16 +500,20 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
         // No attribute reaches this generation.
         target->read.generation = target->known.generation = UINT64_MAX;
         target->read.previousGeneration = target->known.previousGeneration = UINT64_MAX;
-        if (auto *rule = findAttribute(observer->owner); rule != nullptr && !rule->updating) {
-            rule->needsEvaluation = true;
-            stale.push_back(rule->id);
+        if (auto *rule = findAttribute(observer->owner); rule != nullptr) {
+            if (rule->updating) {
+                missedMarkAt = updateCount;
+            } else {
+                mark_stale_locked(rule);
+                stale.push_back(rule);
+            }
         }
         // The new source may bring dependencies, which an added input needs: no read of the owner records them.
         if (observer->explicitInput) add_input_locked(indirect->parent, owner, observer->readAs);
         delete observer;
     }
     forget_former_inputs_locked(indirect, former);
-    walk_observers(std::move(stale));
+    walk_observers(std::move(stale), nullptr);
 }
 
 // Called without attributeLock. Tells the host about an attribute invalidated outside an update. The graph is looked
@@ -826,6 +863,11 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
          requestedType->getValueWitnesses()->getStride() <= entry->type->getValueWitnesses()->getStride());
     const void *value = compatibleType ? entry->storage : nullptr;
     OAGChangedValueFlags flags = static_cast<OAGChangedValueFlags>(0);
+    // A running rule still holds its old value, or none. Read for anything but the running reader itself, no record
+    // says that reader took it, so nothing that is stale by now may be spared.
+    if (entry != nullptr && entry->updating && recorder != updatingAttribute && findAttribute(recorder) != nullptr) {
+        missedMarkAt = updateCount;
+    }
     if (entry != nullptr && value == nullptr && recorder != attribute) {
         // Having no value is news to a recorded recorder too.
         if (auto *owner = findAttribute(recorder); owner != nullptr) {
@@ -875,9 +917,11 @@ bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type)
         pthread_mutex_unlock(&attributeLock);
         return false;
     }
+    // Not an assignment from elsewhere, which marks every observer.
+    const bool stored = !isPart && owner->updating && updatingAttribute == attribute;
     if (owner->hasValue && value == place.address) {
         ++owner->generation;
-        invalidateObservers(owner);
+        invalidateObservers(owner, stored);
         pthread_mutex_unlock(&attributeLock);
         return true;
     }
@@ -911,7 +955,7 @@ bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type)
     owner->hasValue = true;
     keep_set_value(owner);
     ++owner->generation;
-    invalidateObservers(owner);
+    invalidateObservers(owner, stored);
     pthread_mutex_unlock(&attributeLock);
     replaced.destroy();
     // No invalidation callback here: setting an input only dirties the rules that read it. The callback asks the host
