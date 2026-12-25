@@ -8,10 +8,12 @@
 #include <OpenAttributeGraphCxx/Runtime/metadata.hpp>
 
 #include <swift/RemoteInspection/Records.h>
+#include <algorithm>
 #include <cstring>
 
 using OAG::swift::field;
 using OAG::swift::metadata;
+using OAG::swift::payload_copy;
 
 namespace {
 
@@ -178,6 +180,28 @@ bool metadata::read_fields(std::vector<field> &fields) const {
                           record.isIndirectCase(), strong});
     }
     return true;
+}
+
+payload_copy::payload_copy(const metadata *type, const field &enum_case, const void *value) : _case(enum_case) {
+    size_t size = type->vw_size();
+    _alignment = std::max<size_t>(type->getValueWitnesses()->getAlignmentMask() + 1, 16);
+    _buffer = size <= sizeof(_inline) && _alignment == 16
+        ? _inline
+        : ::operator new(size, std::align_val_t(_alignment));
+    auto copy = static_cast<OpaqueValue *>(_buffer);
+    type->vw_initializeWithCopy(copy, static_cast<OpaqueValue *>(const_cast<void *>(value)));
+    type->vw_destructiveProjectEnumData(copy);
+}
+
+payload_copy::~payload_copy() {
+    if (_case.indirect) {
+        swift_release(*static_cast<HeapObject **>(_buffer));
+    } else {
+        _case.type->vw_destroy(static_cast<OpaqueValue *>(_buffer));
+    }
+    if (_buffer != _inline) {
+        ::operator delete(_buffer, std::align_val_t(_alignment));
+    }
 }
 
 void metadata::append_description(CFMutableStringRef description) const OAG_NOEXCEPT {

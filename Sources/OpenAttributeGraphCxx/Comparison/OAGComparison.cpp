@@ -15,6 +15,7 @@
 
 using OAG::swift::field;
 using OAG::swift::metadata;
+using OAG::swift::payload_copy;
 
 // Swift 6.2 added isolated conformances. An older runtime lacks these functions, so they must not be required.
 namespace swift {
@@ -59,41 +60,6 @@ const unsigned char *box_value(const unsigned char *reference, const metadata *t
     size_t mask = type->getValueWitnesses()->getAlignmentMask();
     return *reinterpret_cast<const unsigned char *const *>(reference) + ((sizeof(HeapObject) + mask) & ~mask);
 }
-
-/// A copy of a multi-payload enum, projected to its payload so that the original is not modified.
-class Payload {
-    const field &_case;
-    alignas(16) unsigned char _inline[64];
-    size_t _alignment;
-    void *_buffer;
-
-public:
-    Payload(const metadata *type, const field &enum_case, const unsigned char *value) : _case(enum_case) {
-        size_t size = type->vw_size();
-        _alignment = std::max<size_t>(type->getValueWitnesses()->getAlignmentMask() + 1, 16);
-        _buffer = size <= sizeof(_inline) && _alignment == 16
-            ? _inline
-            : ::operator new(size, std::align_val_t(_alignment));
-        auto copy = static_cast<OpaqueValue *>(_buffer);
-        type->vw_initializeWithCopy(copy, reinterpret_cast<OpaqueValue *>(const_cast<unsigned char *>(value)));
-        type->vw_destructiveProjectEnumData(copy);
-    }
-
-    ~Payload() {
-        if (_case.indirect) {
-            swift_release(*static_cast<HeapObject **>(_buffer));
-        } else {
-            _case.type->vw_destroy(static_cast<OpaqueValue *>(_buffer));
-        }
-        if (_buffer != _inline) {
-            ::operator delete(_buffer, std::align_val_t(_alignment));
-        }
-    }
-
-    Payload(const Payload &) = delete;
-
-    const unsigned char *data() const { return static_cast<const unsigned char *>(_buffer); }
-};
 
 bool compare_payload(const Layout &layout, size_t tag, const unsigned char *lhs, const unsigned char *rhs) {
     const field &enum_case = layout.cases[tag];
@@ -150,7 +116,7 @@ bool compare(const Layout &layout, const unsigned char *lhs, const unsigned char
         if (layout.cases.size() == 1) {
             return compare_payload(layout, tag, lhs, rhs);
         }
-        Payload left(type, enum_case, lhs), right(type, enum_case, rhs);
+        payload_copy left(type, enum_case, lhs), right(type, enum_case, rhs);
         return compare_payload(layout, tag, left.data(), right.data());
     }
     case Layout::Kind::Existential: {
