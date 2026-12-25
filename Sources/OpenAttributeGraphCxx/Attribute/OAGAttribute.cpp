@@ -531,6 +531,8 @@ template <class Visit> void for_each_input_locked(OAGAttribute attribute, const 
 // that evaluation, else one whatever the rule reads.
 void record_input_locked(StoredAttribute *entry, StoredAttribute *owner, OAGAttribute readAs,
                          const StoredAttribute *reading) {
+    // As for a read: a rule is no input of itself.
+    if (entry == owner) return;
     auto *observer = findOrAddObserver(entry, owner, readAs);
     if (reading == nullptr) {
         observer->explicitInput = true;
@@ -606,17 +608,19 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
             delete observer;
             continue;
         }
-        auto *target = findOrAddObserver(after, owner, observer->readAs);
-        ObservedGeneration *next = target->next;
-        const bool explicitInput = target->explicitInput || observer->explicitInput;
-        const uint64_t handed = std::max(target->handed, observer->handed);
-        *target = *observer;
-        target->next = next;
-        target->explicitInput = explicitInput;
-        target->handed = handed;
-        // No attribute reaches this generation.
-        target->read.generation = target->known.generation = UINT64_MAX;
-        target->read.previousGeneration = target->known.previousGeneration = UINT64_MAX;
+        if (owner != after) {
+            auto *target = findOrAddObserver(after, owner, observer->readAs);
+            ObservedGeneration *next = target->next;
+            const bool explicitInput = target->explicitInput || observer->explicitInput;
+            const uint64_t handed = std::max(target->handed, observer->handed);
+            *target = *observer;
+            target->next = next;
+            target->explicitInput = explicitInput;
+            target->handed = handed;
+            // No attribute reaches this generation.
+            target->read.generation = target->known.generation = UINT64_MAX;
+            target->read.previousGeneration = target->known.previousGeneration = UINT64_MAX;
+        }
         if (auto *rule = findAttribute(observer->owner); rule != nullptr) {
             if (rule->updating) {
                 missedMarkAt = updateCount;

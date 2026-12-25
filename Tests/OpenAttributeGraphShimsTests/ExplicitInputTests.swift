@@ -7,6 +7,7 @@ import Testing
 
 private final class Log {
     var evaluations = 0
+    var changed: [Bool] = []
 }
 
 private struct CountingRule: StatefulRule {
@@ -28,6 +29,20 @@ private struct ReadingRule: StatefulRule {
 
     mutating func updateValue() {
         _ = source.value
+        log.evaluations += 1
+        value = log.evaluations
+    }
+}
+
+private struct AskingRule: StatefulRule {
+    typealias Value = Int
+
+    let log: Log
+    let trigger: Attribute<Int>
+
+    mutating func updateValue() {
+        log.changed.append(Graph.anyInputsChanged(excluding: [trigger.identifier]))
+        _ = trigger.value
         log.evaluations += 1
         value = log.evaluations
     }
@@ -180,6 +195,31 @@ struct ExplicitInputTests {
             #expect(reading.value == 2)
             read.value = 2
             #expect(reading.value == 3)
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    // The indirect input leads to the rule by its dependency, then by its source.
+    @Test
+    func aRuleIsNoInputOfItself() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            for bySource in [false, true] {
+                let trigger = Attribute(value: 0)
+                let indirect = IndirectAttribute(source: Attribute(value: 1))
+                let log = Log()
+                let rule = Attribute(AskingRule(log: log, trigger: trigger))
+                if !bySource { indirect.identifier.indirectDependency = rule.identifier }
+                rule.addInput(indirect.identifier, token: 0)
+                #expect(rule.value == 1)
+                if bySource { indirect.identifier.source = rule.identifier }
+
+                for value in 1 ... 2 {
+                    trigger.value = value
+                    #expect(rule.value == value + 1)
+                }
+                #expect(log.changed.dropFirst() == [false, false])
+            }
         }
         withExtendedLifetime(graph) {}
     }
