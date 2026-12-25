@@ -479,10 +479,9 @@ void mark_stale_locked(StoredAttribute *rule) {
 // rule that reads a stale input after its own evaluation, as layout rules do, is marked again. After a running rule
 // was missed, which may have passed an old value on, nothing is spared. A store misses one that way too if that one was
 // handed the old value or is behind a rule the store marks.
-void invalidateObservers(StoredAttribute *source, bool stored = false) {
+void walk_observers(std::vector<StoredAttribute *> pending, const StoredAttribute *storedSource) {
     static uint64_t walks = 0;
     const uint64_t walk = ++walks;
-    std::vector<StoredAttribute *> pending{source};
     while (!pending.empty()) {
         auto *input = pending.back();
         pending.pop_back();
@@ -493,10 +492,10 @@ void invalidateObservers(StoredAttribute *source, bool stored = false) {
             auto *rule = findAttribute(observer->owner);
             if (rule == nullptr) continue;
             if (rule->updating) {
-                if (!stored || behindMarked || observer->handed == rule->update) missedMarkAt = updateCount;
+                if (storedSource == nullptr || behindMarked || observer->handed == rule->update) missedMarkAt = updateCount;
                 continue;
             }
-            if (stored && input == source && source->staleSince > missedMarkAt && rule->update > source->staleSince &&
+            if (input == storedSource && input->staleSince > missedMarkAt && rule->update > input->staleSince &&
                 !observer->explicitInput && observer->handed != rule->update && observer->known.update != rule->update) {
                 continue;
             }
@@ -505,6 +504,10 @@ void invalidateObservers(StoredAttribute *source, bool stored = false) {
             if (rule->visitedInWalk != walk) pending.push_back(rule);
         }
     }
+}
+
+void invalidateObservers(StoredAttribute *source, bool stored = false) {
+    walk_observers({source}, stored ? source : nullptr);
 }
 
 // Called with attributeLock held. Records what a read of `attribute` would: an input of `owner` in its source and in
@@ -548,6 +551,8 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
         *cursor = observer->next;
         moved.push_back(observer);
     }
+    // Walked together, so that what several of them lead to is visited once.
+    std::vector<StoredAttribute *> stale;
     for (auto *observer : moved) {
         forget_input_locked(observer);
         auto *owner = findAttribute(observer->owner);
@@ -571,13 +576,14 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
                 missedMarkAt = updateCount;
             } else {
                 mark_stale_locked(rule);
-                invalidateObservers(rule);
+                stale.push_back(rule);
             }
         }
         // The new source may bring dependencies, which an added input needs: no read of the owner records them.
         if (observer->explicitInput) add_input_locked(indirect->parent, owner, observer->readAs, nullptr);
         delete observer;
     }
+    walk_observers(std::move(stale), nullptr);
 }
 
 // Called with attributeLock held. Cancels a running rule and the rules that are evaluating it: none of them is brought
