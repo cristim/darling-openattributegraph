@@ -55,7 +55,7 @@ const OAGAttributeType OAGAttributeNullType;
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 long OAGGraphInternAttributeType(OAGGraphContextRef context, OAGTypeID body,
-                                 const OAGAttributeType *(*make)(const void *_Nullable context OAG_SWIFT_CONTEXT) OAG_SWIFT_CC(swift),
+                                 const OAGAttributeType *_Nonnull (*_Nonnull make)(const void *_Nullable context OAG_SWIFT_CONTEXT) OAG_SWIFT_CC(swift),
                                  const void *_Nullable makeContext);
 
 OAG_EXTERN_C_END
