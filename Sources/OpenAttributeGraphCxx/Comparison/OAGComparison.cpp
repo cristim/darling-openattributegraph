@@ -109,7 +109,7 @@ bool compare(const Layout &layout, const unsigned char *lhs, const unsigned char
             return true;
         }
         const field &enum_case = layout.cases[tag];
-        if (enum_case.type == nullptr) {
+        if (!enum_case.readable) {
             return std::memcmp(lhs, rhs, type->vw_size()) == 0;
         }
         // A single payload is stored as it is.
@@ -212,18 +212,25 @@ void build(Layout &layout) {
     switch (type->getKind()) {
     case MetadataKind::Struct:
     case MetadataKind::Tuple:
-        if (type->read_fields(fields)) {
+        if (!type->is_imported() && type->read_fields(fields) &&
+            std::all_of(fields.begin(), fields.end(), [](const field &member) { return member.readable; })) {
             build_fields(layout, fields);
         }
         break;
     case MetadataKind::Enum:
     case MetadataKind::Optional:
-        if (!type->getValueWitnesses()->flags.hasEnumWitnesses() || !type->read_fields(fields) || fields.empty()) {
+        if (!type->getValueWitnesses()->flags.hasEnumWitnesses() || type->is_imported() ||
+            !type->read_fields(fields)) {
+            break;
+        }
+        // Cases with empty payloads have nothing to compare.
+        fields.resize(type->num_payload_cases());
+        if (fields.empty()) {
             break;
         }
         layout.kind = Layout::Kind::Enum;
         for (auto &enum_case : fields) {
-            layout.payloads.push_back(enum_case.type == nullptr || enum_case.indirect
+            layout.payloads.push_back(!enum_case.readable || enum_case.indirect
                                           ? nullptr
                                           : layout_for(enum_case.type, mode));
         }
