@@ -374,6 +374,35 @@ struct ReadRecorderTests {
         withExtendedLifetime(graph) {}
     }
 
+    /// The reader takes the old value through the context of another rule, or of the input, so no record says it did.
+    @Test(arguments: [false, true])
+    func aValueTakenThroughAContextWhileItsInputRunsIsNotKept(throughItsOwn: Bool) {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let log = Log()
+            let readers = Readers()
+            let source = Attribute(value: 1)
+            let other = Attribute(value: 1)
+            let input = Attribute(CycleRule(source: source, readers: readers))
+            let lender = Attribute(BodyRule { other.value })
+            let owner = throughItsOwn ? input.identifier : lender.identifier
+            let reader = Attribute(BodyRule {
+                log.owner += 1
+                if log.owner == 1 { _ = throughItsOwn ? input.value.second : lender.value }
+                return AnyRuleContext(attribute: owner)[input].second * 10
+            })
+            #expect(reader.value == 10)
+
+            // The input reads the reader and then the lender, whose store comes after the loan.
+            readers.attributes = throughItsOwn ? [reader] : [reader, lender]
+            other.value = 2
+            source.value = 2
+            #expect(input.value.second == 2)
+            #expect(reader.value == 20)
+        }
+        withExtendedLifetime(graph) {}
+    }
+
     @Test(arguments: [false, true])
     func anAssignedOrExplicitInputMarksARuleThatDidNotReadIt(explicit: Bool) {
         let graph = Graph()

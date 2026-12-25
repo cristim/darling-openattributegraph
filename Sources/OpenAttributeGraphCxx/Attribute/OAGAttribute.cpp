@@ -1646,6 +1646,11 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
          requestedType->getValueWitnesses()->getStride() <= entry->type->getValueWitnesses()->getStride());
     const void *value = compatibleType ? entry->storage : nullptr;
     OAGChangedValueFlags flags = static_cast<OAGChangedValueFlags>(0);
+    // A running rule still holds its old value, or none. Read for anything but the running reader itself, no record
+    // says that reader took it, so nothing that is stale by now may be spared.
+    if (entry != nullptr && entry->updating && recorder != runningRule && findAttribute(recorder) != nullptr) {
+        missedMarkAt = updateCount;
+    }
     if (entry != nullptr && value == nullptr && recorder != attribute) {
         // Having no value is news to a recorded recorder too.
         if (auto *owner = findAttribute(recorder); owner != nullptr) {
