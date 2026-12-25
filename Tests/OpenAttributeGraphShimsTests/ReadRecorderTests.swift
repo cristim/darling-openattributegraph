@@ -172,6 +172,8 @@ private struct AskingRule: StatefulRule {
 
 private final class Switches {
     var reads = true
+    var writesFromNestedRule = false
+    var writesPart = false
 }
 
 private struct SwitchedRule: StatefulRule {
@@ -200,6 +202,36 @@ private struct SilentRule: StatefulRule {
         let read = source
         if switches.reads { value = read }
     }
+}
+
+/// Stores its source as the second field. On request it first assigns the whole value from a nested rule, or writes the
+/// field as a part of itself.
+private struct WritingRule: StatefulRule {
+    typealias Value = Pair
+
+    @Attribute var source: Int
+    let switches: Switches
+
+    mutating func updateValue() {
+        let read = source
+        if switches.writesFromNestedRule {
+            let own = attribute
+            _ = Attribute(BodyRule {
+                own.value = Pair(first: 0, second: 100)
+                return 0
+            }).value
+        }
+        if switches.writesPart {
+            let part: Attribute<Int> = attribute[offset: { .of(&$0.second) }]
+            part.value = 100
+        }
+        value = Pair(first: 0, second: read)
+    }
+}
+
+/// How the input changes after its reader has skipped it twice.
+private enum Change: CaseIterable {
+    case ownStore, storeOfAnAddedInput, assignment, assignmentFromANestedRule, partAssignment, ownPartWrite
 }
 
 /// Reads `input` only in its first run and while `trigger` is as in the run before, and keeps what it got.
@@ -526,24 +558,41 @@ struct ReadRecorderTests {
         withExtendedLifetime(graph) {}
     }
 
-    @Test(arguments: [false, true])
-    func anAssignedOrExplicitInputMarksARuleThatDidNotReadIt(explicit: Bool) {
+    /// A store by the input's own rule spares a reader that skipped the input twice. Every other change marks it.
+    @Test(arguments: Change.allCases)
+    private func onlyItsOwnStoreSparesARuleThatSkippedTheInput(change: Change) {
         let graph = Graph()
         Subgraph(graph: graph).apply {
             let log = Log()
             let switches = Switches()
             let source = Attribute(value: 1)
-            let input = Attribute(BodyRule { source.value })
-            let rule = Attribute(SwitchedRule(trigger: source, input: input, switches: switches, log: log))
-            if explicit { rule.addInput(input, token: 0) }
+            let trigger = Attribute(value: 1)
+            let input = Attribute(WritingRule(source: source, switches: switches))
+            let second: Attribute<Int> = input[offset: { .of(&$0.second) }]
+            let rule = Attribute(SwitchedRule(trigger: trigger, input: second, switches: switches, log: log))
+            if change == .storeOfAnAddedInput { rule.addInput(input, token: 0) }
             #expect(rule.value == 1)
 
             switches.reads = false
-            source.value = 2
-            #expect(rule.value == 2)
-            // An explicit input is a signal, stored by the rule itself; an assignment comes from elsewhere.
-            if explicit { _ = input.value } else { input.value = 100 }
-            #expect(rule.value == 3)
+            for value in 2 ... 3 {
+                trigger.value = value
+                #expect(rule.value == value)
+            }
+            switch change {
+            case .assignment:
+                input.value = Pair(first: 0, second: 100)
+            case .partAssignment:
+                second.value = 100
+            default:
+                // A change from outside marks every observer, so the rule runs before the input does.
+                source.value = 2
+                #expect(rule.value == 4)
+                switches.writesFromNestedRule = change == .assignmentFromANestedRule
+                switches.writesPart = change == .ownPartWrite
+                _ = input.value
+            }
+            let marksTwice = [.storeOfAnAddedInput, .assignmentFromANestedRule, .ownPartWrite].contains(change)
+            #expect(rule.value == (marksTwice ? 5 : 4))
         }
         withExtendedLifetime(graph) {}
     }
@@ -566,6 +615,73 @@ struct ReadRecorderTests {
             switches.reads = true
             #expect(input.value == 1)
             #expect(reader.value == 1)
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    /// The lender is lent an input that has no value: the value that follows is news to it.
+    @Test
+    func aLentReadThatFindsNoValueIsHandedToTheLender() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let log = Log()
+            let switches = Switches()
+            let source = Attribute(value: 1)
+            let input = Attribute(SilentRule(source: source, switches: switches))
+            let lender = Attribute(BodyRule {
+                log.owner += 1
+                return 0
+            })
+            let borrower = Attribute(BodyRule {
+                _ = lender.value
+                // The context's subscripts cannot express a read that may find no value.
+                _ = __OAGGraphGetInputValue(lender.identifier, input.identifier, [], Metadata(Int.self))
+                return 0
+            })
+            #expect(borrower.value == 0)
+
+            switches.reads = false
+            input.invalidateValue()
+            #expect(borrower.value == 0)
+            #expect(log.owner == 2)
+
+            switches.reads = true
+            #expect(input.value == 1)
+            _ = lender.value
+            #expect(log.owner == 3)
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    @Test
+    func aRuleToldThereIsNoValueHearsOfItAfterARunThatSkipsIt() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let log = Log()
+            let switches = Switches()
+            let reader = Switches()
+            let source = Attribute(value: 1)
+            let trigger = Attribute(value: 1)
+            let input = Attribute(SilentRule(source: source, switches: switches))
+            let weakly = WeakAttribute(input)
+            let rule = Attribute(BodyRule {
+                log.child += 1
+                _ = trigger.value
+                if reader.reads { _ = weakly.value }
+                return log.child
+            })
+            #expect(rule.value == 1)
+
+            switches.reads = false
+            input.invalidateValue()
+            #expect(rule.value == 2)
+            reader.reads = false
+            trigger.value = 2
+            #expect(rule.value == 3)
+
+            switches.reads = true
+            #expect(input.value == 1)
+            #expect(rule.value == 4)
         }
         withExtendedLifetime(graph) {}
     }
