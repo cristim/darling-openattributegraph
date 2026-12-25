@@ -896,7 +896,7 @@ bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type)
         return false;
     }
     // Not an assignment from elsewhere, which marks every observer.
-    const bool stored = !isPart && owner->updating && updatingAttribute == attribute;
+    const bool stored = updatingAttribute == attribute;
     if (owner->hasValue && value == place.address) {
         ++owner->generation;
         invalidateObservers(owner, stored);
