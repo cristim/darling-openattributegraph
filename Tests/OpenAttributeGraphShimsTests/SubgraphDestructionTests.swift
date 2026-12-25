@@ -607,7 +607,8 @@ struct SubgraphDestructionTests {
             onDestroy: {
                 _ = input.value
                 record()
-            }
+            },
+            onValueDeinit: record
         ))
         let rule = live.apply { Attribute(Reading { doomed.invalidate(); return 1 }) }
         var handled = 0
@@ -646,6 +647,15 @@ struct SubgraphDestructionTests {
         }
         #expect(log.destroys == 2)
         #expect(handled == 3)
+
+        // The first probe's value was kept, and goes with the graph.
+        graph.withMainThreadHandler({ run in
+            handled += 1
+            runOnAnotherThread(run)
+        }) {
+            graph.invalidate()
+        }
+        #expect(onCaller == [false, false, false])
     }
 
     @Test

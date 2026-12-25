@@ -821,7 +821,14 @@ void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph) {
     unlock_attributes();
 }
 
-// Called while the graph is being invalidated or released. Frees the values kept for it.
+namespace {
+void destroy_values(const void *values) {
+    for (auto &value : *static_cast<std::vector<TakenValue> *>(const_cast<void *>(values))) value.destroy();
+}
+}
+
+// Called while the graph is being invalidated or released. Frees what is kept for it, the values through its main thread
+// handler if it has one.
 void OAGAttributesForgetGraph(OAGGraphRef graph) {
     std::vector<TakenValue> values;
     pthread_mutex_lock(&attributeLock);
@@ -837,7 +844,9 @@ void OAGAttributesForgetGraph(OAGGraphRef graph) {
         left = leftValues.erase(left);
     }
     unlock_attributes();
-    for (auto &value : values) value.destroy();
+    if (!values.empty() && OAGSwiftMainThreadHandlerGraph() == graph) OAGSwiftRunOnMainThread(destroy_values, &values);
+    // Without a handler, and what a handler did not run.
+    destroy_values(&values);
 }
 
 // False once the attribute, or a source it reads through, is destroyed.
