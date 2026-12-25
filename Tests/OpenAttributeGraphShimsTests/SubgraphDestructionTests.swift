@@ -916,6 +916,40 @@ struct SubgraphDestructionTests {
         #expect(reader.value == 5)
     }
 
+    @Test
+    func aReaderOfADestroyedIndirectAttributeStillHearsItsSource() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let source = live.apply { Attribute(value: 1) }
+        let indirect = doomed.apply { IndirectAttribute(source: source) }
+        let reader = live.apply { Attribute(Reading { indirect.value }) }
+        let both = live.apply { Attribute(Reading { source.value + indirect.value }) }
+        var runs = 0
+        let added = live.apply {
+            Attribute(Reading {
+                runs += 1
+                return 0
+            })
+        }
+        _ = added.value
+        added.addInput(indirect.identifier, token: 0)
+        _ = added.value
+        #expect(reader.value == 1)
+        #expect(both.value == 2)
+        let before = runs
+        doomed.invalidate()
+        #if OPENATTRIBUTEGRAPH_TEST_HOOKS
+        // One record each: the two reads of `both` became one.
+        #expect(observerCount(source.identifier) == 3)
+        #endif
+        source.value = 2
+        #expect(reader.value == 2)
+        #expect(both.value == 4)
+        _ = added.value
+        #expect(runs == before + 1)
+    }
+
     #if OPENATTRIBUTEGRAPH_TEST_HOOKS
     @Test
     func aDestroyedReaderStopsObservingItsInput() {

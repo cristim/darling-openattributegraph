@@ -417,6 +417,15 @@ ObservedGeneration *findOrAddObserver(StoredAttribute *input, StoredAttribute *o
     return *cursor;
 }
 
+// Called with attributeLock held. Adds what `record` says to `into`, a record of the same member by the same owner.
+void merge_record(ObservedGeneration &into, const ObservedGeneration &record) {
+    if (record.read.update > into.read.update) into.read = record.read;
+    if (record.known.update > into.known.update) into.known = record.known;
+    into.explicitInput = into.explicitInput || record.explicitInput;
+    into.handed = std::max(into.handed, record.handed);
+    into.heard = std::max(into.heard, record.heard);
+}
+
 // Called with attributeLock held, before a record of an input is deleted.
 void forget_input_locked(const ObservedGeneration *observer) {
     auto *owner = findAttribute(observer->owner);
@@ -690,10 +699,28 @@ void destroy_invalidated_locked(OAGAttribute keep) {
         for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
             for (auto **cursor = &entry->observers; *cursor != nullptr;) {
                 auto *observer = *cursor;
-                // Not readAs: one record stands for every way a member was read, through surviving offsets too.
-                if (removed.count(observer->owner) == 0 && removed.count(observer->key.attribute) == 0) {
-                    cursor = &observer->next;
-                    continue;
+                if (removed.count(observer->owner) == 0) {
+                    // Not readAs: one record stands for every way a member was read, through surviving offsets too.
+                    if (removed.count(observer->key.attribute) == 0) {
+                        cursor = &observer->next;
+                        continue;
+                    }
+                    // A destroyed indirect attribute still reads this one: the record now names what that does.
+                    if (find_left_link(observer->key.attribute) != nullptr &&
+                        resolve_locked(observer->key.attribute) == entry) {
+                        const ReadKey key = read_key(observer->readAs);
+                        auto *other = entry->observers;
+                        while (other != nullptr &&
+                               (other == observer || other->owner != observer->owner || !(other->key == key))) {
+                            other = other->next;
+                        }
+                        if (other == nullptr) {
+                            observer->key = key;
+                            cursor = &observer->next;
+                            continue;
+                        }
+                        merge_record(*other, *observer);
+                    }
                 }
                 *cursor = observer->next;
                 forget_input_locked(observer);
