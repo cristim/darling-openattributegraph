@@ -20,7 +20,6 @@ std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraph
                                                    bool onlyDirty);
 void OAGAttributesInvalidateSubgraph(OAGSubgraphRef subgraph);
 void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph);
-OAGTypeID OAGAttributeValueType(OAGAttribute attribute);
 
 namespace {
 // The tree of subgraphs. A parent does not own its children: it only lists the ones that were added to it (they are
@@ -332,7 +331,8 @@ void OAGSubgraphUpdate(OAGSubgraphRef cf_subgraph, OAGAttributeFlags flags) {
             return;
         }
         for (OAGAttribute attribute : dirty) {
-            OAGGraphGetValue(attribute, 0, OAGAttributeValueType(attribute));
+            // GUESS: an update inside a rule is no read of that rule.
+            OAGGraphUpdateValue(attribute);
         }
     }
 }
