@@ -223,4 +223,28 @@ struct ExplicitInputTests {
         }
         withExtendedLifetime(graph) {}
     }
+
+    // While the source is the rule itself, its own record is the only one of the input.
+    @Test(arguments: [false, true])
+    func anInputThatLedBackToTheRuleFollowsTheNextSource(reads: Bool) {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let indirect = IndirectAttribute(source: Attribute(value: 1))
+            let next = Attribute(value: 1)
+            let log = Log()
+            let rule = reads
+                ? Attribute(ReadingRule(log: log, source: indirect.attribute))
+                : Attribute(CountingRule(log: log))
+            if !reads { rule.addInput(indirect.identifier, token: 0) }
+            #expect(rule.value == 1)
+            indirect.identifier.source = rule.identifier
+            #expect(rule.value == 2)
+            indirect.identifier.source = next.identifier
+            #expect(rule.value == 3)
+
+            next.value = 2
+            #expect(rule.value == 4)
+        }
+        withExtendedLifetime(graph) {}
+    }
 }
