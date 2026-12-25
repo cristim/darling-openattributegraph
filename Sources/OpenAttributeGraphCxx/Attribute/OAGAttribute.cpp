@@ -339,6 +339,19 @@ std::pair<OAGAttribute, uint64_t> find_source_locked(OAGAttribute id) {
     return {id, offset};
 }
 
+// Called with attributeLock held. The attribute that keeps the record of a read of `id`: the end of the chain, or once
+// that is destroyed the last indirect attribute on the way that is left, which may get another source. Null if neither.
+StoredAttribute *record_holder_locked(OAGAttribute id) {
+    StoredAttribute *holder = nullptr;
+    for (; id != OAGAttributeNil; id = parent_of_locked(id).first) {
+        auto *entry = findAttribute(id);
+        if (entry != nullptr && (entry->parent == OAGAttributeNil || entry->defaultSource != OAGAttributeNil)) {
+            holder = entry;
+        }
+    }
+    return holder;
+}
+
 // Called with attributeLock held. The attribute that an offset or indirect one stands for, or the attribute itself;
 // null if that is destroyed.
 StoredAttribute *resolve_locked(OAGAttribute id) {
@@ -514,17 +527,17 @@ void invalidateObservers(StoredAttribute *source, bool stored = false) {
 }
 
 // Called with attributeLock held. Calls `visit` for each attribute that a read of `attribute` records an input in: the
-// dependencies on the way to its source, and the source.
+// dependencies on the way to its source, and the source (see record_holder_locked).
 template <class Visit> void for_each_input_locked(OAGAttribute attribute, const Visit &visit) {
-    StoredAttribute *entry;
+    StoredAttribute *holder = record_holder_locked(attribute);
     for (;; attribute = parent_of_locked(attribute).first) {
-        entry = findAttribute(attribute);
+        auto *entry = findAttribute(attribute);
         if (entry != nullptr && entry->storage == nullptr && entry->dependency != OAGAttributeNil) {
             for_each_input_locked(entry->dependency, visit);
         }
         if (parent_of_locked(attribute).first == OAGAttributeNil) break;
     }
-    if (entry != nullptr) visit(entry);
+    if (holder != nullptr) visit(holder);
 }
 
 // Called with attributeLock held. Makes `entry` an input of `owner`, read as `readAs`. With `reading` it is an input of
@@ -575,12 +588,12 @@ void forget_former_inputs_locked(const StoredAttribute *indirect, const std::uno
 // Called with attributeLock held. Gives an indirect attribute another source: the rules that read through it are
 // stale, and what they read counts as changed.
 void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
-    StoredAttribute *before = resolve_locked(indirect->parent);
+    StoredAttribute *before = record_holder_locked(indirect->id);
     std::unordered_set<StoredAttribute *> former;
     for_each_input_locked(indirect->parent, [&](StoredAttribute *entry) { former.insert(entry); });
     indirect->parent = source;
     if (before == nullptr) return;
-    StoredAttribute *after = resolve_locked(source);
+    StoredAttribute *after = record_holder_locked(indirect->id);
     if (after == nullptr) {
         // Without a new source the records stay on the old one.
         after = before;
@@ -707,6 +720,30 @@ bool is_invalidated_locked(OAGAttribute id) {
     return false;
 }
 
+// Called with attributeLock held, for a record taken from a destroyed attribute. It moves to a surviving indirect
+// attribute that was read through, so that the owner hears of the next source, or else it is deleted.
+void keep_on_holder_locked(ObservedGeneration *observer) {
+    auto *owner = findAttribute(observer->owner);
+    // A destroyed indirect attribute in the key is named as its link does (see destroy_invalidated_locked).
+    const ReadKey key = find_left_link(observer->key.attribute) != nullptr ? read_key(observer->readAs) : observer->key;
+    auto *holder = owner != nullptr ? record_holder_locked(key.attribute) : nullptr;
+    // A holder without a parent is a source that is still there: the destroyed attribute was only a dependency.
+    if (holder == nullptr || holder->parent == OAGAttributeNil) {
+        delete observer;
+        return;
+    }
+    for (auto *other = holder->observers; other != nullptr; other = other->next) {
+        if (other->owner != observer->owner || !(other->key == key)) continue;
+        merge_record(*other, *observer);
+        delete observer;
+        return;
+    }
+    observer->key = key;
+    observer->next = holder->observers;
+    holder->observers = observer;
+    owner->inputs.emplace_back(holder, observer);
+}
+
 void destroy_attribute(StoredAttribute *entry) {
     if (entry->body != nullptr) {
         entry->bodyType->vw_destroy(reinterpret_cast<swift::OpaqueValue *>(entry->body));
@@ -788,7 +825,7 @@ void destroy_invalidated_locked(OAGAttribute keep) {
                     }
                     // A destroyed indirect attribute still reads this one: the record now names what that does.
                     if (find_left_link(observer->key.attribute) != nullptr &&
-                        resolve_locked(observer->key.attribute) == entry) {
+                        record_holder_locked(observer->key.attribute) == entry) {
                         const ReadKey key = read_key(observer->readAs);
                         auto *other = entry->observers;
                         while (other != nullptr &&
@@ -813,7 +850,7 @@ void destroy_invalidated_locked(OAGAttribute keep) {
                 auto *observer = entry->observers;
                 entry->observers = observer->next;
                 forget_input_locked(observer);
-                delete observer;
+                keep_on_holder_locked(observer);
             }
             // SwiftUI reads old rules after their subgraph is gone, so the last value stays readable.
             if (entry->hasValue && !entry->graphDestroyed) {
@@ -1523,6 +1560,14 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         }
         unlock_attributes();
         const OAGValue base = get_value(parent, readAs, recorder, options, parentType, weak);
+        // With its source destroyed, no attribute further down records the read.
+        pthread_mutex_lock(&attributeLock);
+        if (auto *owner = findAttribute(recorder); owner != nullptr) {
+            if (auto *holder = findAttribute(attribute); holder != nullptr && record_holder_locked(attribute) == holder) {
+                record_input_locked(holder, owner, readAs, owner);
+            }
+        }
+        unlock_attributes();
         if (inUse) OAGAttributesEndUse(attribute);
         return {base.value != nullptr ? static_cast<const char *>(base.value) + offset : nullptr, base.flags};
     }
