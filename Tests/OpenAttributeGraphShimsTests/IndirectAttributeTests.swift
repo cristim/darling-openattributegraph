@@ -6,6 +6,43 @@
 import OpenAttributeGraphShims
 import Testing
 
+private final class Log {
+    var runs = 0
+    var changed: [Bool] = []
+    var invalidated: [AnyAttribute] = []
+}
+
+private struct ReadingRule: StatefulRule {
+    typealias Value = Int
+
+    let source: Attribute<Int>
+    let log: Log
+
+    mutating func updateValue() {
+        log.runs += 1
+        let (read, changed) = source.changedValue()
+        log.changed.append(changed)
+        value = read
+    }
+}
+
+private struct SkippingRule: StatefulRule {
+    typealias Value = Int
+
+    let source: Attribute<Int>
+
+    mutating func updateValue() {
+        if !hasValue || Graph.anyInputsChanged(excluding: []) {
+            value = source.value
+        }
+    }
+}
+
+private struct Pair {
+    var first: Int
+    var second: Int
+}
+
 @MainActor
 @Suite(.enabled(if: attributeGraphVendor == .oag))
 struct IndirectAttributeTests {
@@ -32,5 +69,64 @@ struct IndirectAttributeTests {
             indirect.source = secondChild
             #expect(indirect.value == 67)
         }
+    }
+
+    @Test
+    func rulesThatReadItSeeTheNewSource() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let indirect = IndirectAttribute(source: Attribute(value: 1))
+            let log = Log()
+            let rule = Attribute(ReadingRule(source: indirect.projectedValue, log: log))
+            let outer = Attribute(ReadingRule(source: rule, log: Log()))
+            let skipping = Attribute(SkippingRule(source: indirect.projectedValue))
+            #expect(outer.value == 1)
+            #expect(skipping.value == 1)
+
+            let second = Attribute(value: 2)
+            indirect.source = second
+            #expect(outer.value == 2)
+            #expect(skipping.value == 2)
+            #expect(log.changed == [true, true])
+
+            indirect.source = second
+            _ = rule.value
+            #expect(log.runs == 2)
+
+            indirect.identifier.source = .nil
+            #expect(outer.value == 1)
+            indirect.source = second
+            #expect(outer.value == 2)
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    @Test
+    func changingTheSourceTellsTheHostOnce() {
+        let graph = Graph()
+        let log = Log()
+        graph.onInvalidation { log.invalidated.append($0) }
+        Subgraph(graph: graph).apply {
+            let indirect = IndirectAttribute(source: Attribute(value: 1))
+            let second = Attribute(value: 2)
+            indirect.source = second
+            indirect.source = second
+            #expect(log.invalidated == [indirect.identifier])
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    // Reading through the attribute itself would never end.
+    @Test
+    func aSourceThatReadsThroughTheAttributeItselfIsRefused() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let source = Attribute(value: Pair(first: 1, second: 2))
+            let indirect = IndirectAttribute(source: source)
+            indirect.identifier.source = indirect.projectedValue[offset: { .of(&$0.first) }].identifier
+            #expect(indirect.identifier.source == source.identifier)
+            #expect(indirect.value.first == 1)
+        }
+        withExtendedLifetime(graph) {}
     }
 }
