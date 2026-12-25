@@ -492,7 +492,9 @@ void walk_observers(std::vector<StoredAttribute *> pending, const StoredAttribut
             auto *rule = findAttribute(observer->owner);
             if (rule == nullptr) continue;
             if (rule->updating) {
-                if (storedSource == nullptr || behindMarked || observer->handed == rule->update) missedMarkAt = updateCount;
+                if (storedSource == nullptr || behindMarked || observer->handed == rule->update) {
+                    missedMarkAt = updateCount;
+                }
                 continue;
             }
             if (input == storedSource && input->staleSince > missedMarkAt && rule->update > input->staleSince &&
@@ -1121,6 +1123,7 @@ std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraph
 
 // One pass over the attributes, however many subgraphs go.
 void OAGAttributesInvalidateSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs) {
+    if (subgraphs.empty()) return;
     const std::unordered_set<OAGSubgraphRef> doomed(subgraphs.begin(), subgraphs.end());
     pthread_mutex_lock(&attributeLock);
     for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
@@ -1177,7 +1180,7 @@ std::vector<StoredAttribute *> search_order_locked(OAGAttribute start, OAGSearch
     order.push_back(first);
     for (size_t position = 0; position < order.size(); ++position) {
         for (StoredAttribute *next : neighbors[order[position]]) {
-            // GUESS: an attribute without a graph (created outside any subgraph, or its graph is released) is always followed.
+            // GUESS: an attribute without a graph (made outside any subgraph, or its graph released) is always followed.
             const bool otherGraph = next->graph != nullptr && first->graph != nullptr && next->graph != first->graph;
             if (otherGraph && !(options & OAGSearchOptionsTraverseGraphContexts)) continue;
             if (seen.insert(next).second) order.push_back(next);
