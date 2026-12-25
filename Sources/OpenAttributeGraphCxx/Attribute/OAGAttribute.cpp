@@ -774,6 +774,11 @@ OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * 
 }
 
 namespace {
+// Who a read without another recorder is for: the rule being updated, unless OAGGraphClearUpdate hid it.
+OAGAttribute current_reader() {
+    return OAG::Graph::updates_are_hidden() ? OAGAttributeNil : updatingAttribute;
+}
+
 // Reads `attribute` and records it as the input `readAs` of `recorder`; a nil recorder records nothing.
 OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute recorder, OAGValueOptions options,
                    OAGTypeID type) {
@@ -813,7 +818,10 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         const bool previousWasStale = updatingAttributeWasStale;
         updatingAttribute = attribute;
         updatingAttributeWasStale = wasStale;
-        OAGSwiftUpdateRule(entry->ruleIndex, entry->body, attribute);
+        {
+            const OAG::Graph::UpdateScope scope;
+            OAGSwiftUpdateRule(entry->ruleIndex, entry->body, attribute);
+        }
         updatingAttribute = previous;
         updatingAttributeWasStale = previousWasStale;
         pthread_mutex_lock(&attributeLock);
@@ -860,7 +868,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
 }
 
 const OAGValue OAGGraphGetValue(OAGAttribute attribute, OAGValueOptions options, OAGTypeID type) {
-    return get_value(attribute, attribute, updatingAttribute, options, type);
+    return get_value(attribute, attribute, current_reader(), options, type);
 }
 
 bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type) {
