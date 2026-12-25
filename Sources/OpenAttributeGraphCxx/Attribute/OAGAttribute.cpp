@@ -286,6 +286,8 @@ struct TakenValue {
 
 // What strong reads still get of a destroyed attribute until the graph is destroyed: its last value, or, for an offset
 // or indirect one, what it read through.
+// A rule destroyed without a value has nothing to keep, so a strong read of it aborts, also when invalidateValue or
+// mutateBody(invalidating: true) dropped the value first. Upstream never destroys attributes and would run the rule.
 struct LeftValue {
     TakenValue value;
     OAGGraphRef graph;
@@ -829,6 +831,7 @@ void destroy_values(const void *values) {
 
 // Called while the graph is being invalidated or released. Frees what is kept for it, the values through its main thread
 // handler if it has one.
+// A deinitializer of such a value must not strongly read another destroyed attribute of the graph: that aborts.
 void OAGAttributesForgetGraph(OAGGraphRef graph) {
     std::vector<TakenValue> values;
     pthread_mutex_lock(&attributeLock);
