@@ -673,9 +673,10 @@ struct ReadRecorderTests {
         withExtendedLifetime(graph) {}
     }
 
-    /// A record stays on the old source while the new one is destroyed, and can later move onto a newer one.
+    /// `second` turns `indirect` back to `first` while it is read through it: the record of that read stays on `second`,
+    /// and the older one on `first` later moves onto it.
     @Test
-    func comingBackFromADestroyedSourceKeepsTheLaterRead() {
+    func aRecordThatMovesOntoALaterReadKeepsIt() {
         let graph = Graph()
         Subgraph(graph: graph).apply {
             let log = Log()
@@ -683,11 +684,13 @@ struct ReadRecorderTests {
             let source = Attribute(value: 1)
             let trigger = Attribute(value: 1)
             let first = Attribute(value: 7)
-            let second = Attribute(BodyRule { source.value })
-            let child = Subgraph(graph: graph)
-            let gone = child.apply { Attribute(value: 0) }
-            child.invalidate()
             let indirect = IndirectAttribute(source: first)
+            var turnsBack = false
+            let second = Attribute(BodyRule {
+                let read = source.value
+                if turnsBack { indirect.identifier.source = first.identifier }
+                return read
+            })
             var kept = 0
             let rule = Attribute(BodyRule {
                 log.owner += 1
@@ -697,17 +700,16 @@ struct ReadRecorderTests {
             })
             #expect(rule.value == 7)
 
-            indirect.identifier.source = gone.identifier
             indirect.identifier.source = second.identifier
-            trigger.value = 2
+            turnsBack = true
             #expect(rule.value == 1)
+            turnsBack = false
+            #expect(indirect.identifier.source == first.identifier)
 
-            indirect.identifier.source = gone.identifier
-            indirect.identifier.source = first.identifier
             indirect.identifier.source = second.identifier
             switches.reads = false
             source.value = 2
-            trigger.value = 3
+            trigger.value = 2
             #expect(rule.value == 1)
             let runs = log.owner
 
