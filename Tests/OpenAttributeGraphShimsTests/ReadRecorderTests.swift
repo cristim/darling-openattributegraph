@@ -663,6 +663,51 @@ struct ReadRecorderTests {
         withExtendedLifetime(graph) {}
     }
 
+    /// A record stays on the old source while the new one is destroyed, and can later move onto a newer one.
+    @Test
+    func comingBackFromADestroyedSourceKeepsTheLaterRead() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let log = Log()
+            let switches = Switches()
+            let source = Attribute(value: 1)
+            let trigger = Attribute(value: 1)
+            let first = Attribute(value: 7)
+            let second = Attribute(BodyRule { source.value })
+            let child = Subgraph(graph: graph)
+            let gone = child.apply { Attribute(value: 0) }
+            child.invalidate()
+            let indirect = IndirectAttribute(source: first)
+            var kept = 0
+            let rule = Attribute(BodyRule {
+                log.owner += 1
+                _ = trigger.value
+                if switches.reads { kept = indirect.value }
+                return kept
+            })
+            #expect(rule.value == 7)
+
+            indirect.identifier.source = gone.identifier
+            indirect.identifier.source = second.identifier
+            trigger.value = 2
+            #expect(rule.value == 1)
+
+            indirect.identifier.source = gone.identifier
+            indirect.identifier.source = first.identifier
+            indirect.identifier.source = second.identifier
+            switches.reads = false
+            source.value = 2
+            trigger.value = 3
+            #expect(rule.value == 1)
+            let runs = log.owner
+
+            #expect(second.value == 2)
+            _ = rule.value
+            #expect(log.owner == runs + 1)
+        }
+        withExtendedLifetime(graph) {}
+    }
+
     @Test
     func aReadForARuleThatIsNotRunningLeavesTheChangeForIt() {
         let graph = Graph()
