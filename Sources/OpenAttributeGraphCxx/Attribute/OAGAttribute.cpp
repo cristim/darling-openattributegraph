@@ -705,6 +705,11 @@ OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * 
                                       OAGAttributeNil, OAGAttributeNil, 0,
                                       value != nullptr ? 1u : 0u, nullptr, subgraph, graph, nullptr};
     entry->external = isRule && (OAGSwiftRuleFlags(index) & OAGAttributeTypeFlagsExternal) != 0;
+    // Its value comes from outside: only a read without a value, or an invalidation, runs its body.
+    if (entry->external) {
+        entry->needsEvaluation = false;
+        entry->evaluated = true;
+    }
     pthread_mutex_lock(&attributeLock);
     registerAttribute(entry);
     pthread_mutex_unlock(&attributeLock);
