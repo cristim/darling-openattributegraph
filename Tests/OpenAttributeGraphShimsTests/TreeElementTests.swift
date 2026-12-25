@@ -27,6 +27,7 @@ struct TreeElementTests {
     func recordsElementsValuesAndNodes() throws {
         let graph = Graph()
         let subgraph = Subgraph(graph: graph)
+        defer { withExtendedLifetime(subgraph) {} }
         let (outer, inner, node) = subgraph.apply { () -> (Attribute<Int>, Attribute<Int>, Attribute<Int>) in
             let outer = Attribute(value: 1)
             let inner = Attribute(value: 2)
@@ -107,6 +108,7 @@ struct TreeElementTests {
     func forgetsDestroyedAttributes() throws {
         let graph = Graph()
         let parent = Subgraph(graph: graph)
+        defer { withExtendedLifetime(parent) {} }
         let child = Subgraph(graph: graph)
         let owner = parent.apply { Attribute(value: 0) }
         let value = child.apply { Attribute(value: 1) }
@@ -142,6 +144,7 @@ struct TreeElementTests {
         let graph = Graph()
         let subgraph = Subgraph(graph: graph)
         let other = Subgraph(graph: graph)
+        defer { withExtendedLifetime((subgraph, other)) {} }
         let (top, inner) = subgraph.apply { (Attribute(value: 1), Attribute(value: 2)) }
         subgraph.apply {
             Subgraph.beginTreeElement(value: top, flags: 0)

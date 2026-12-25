@@ -146,6 +146,7 @@ struct SubgraphDestructionTests {
     func aRuleThatInvalidatesItsSubgraphFinishesBeforeItIsDestroyed() {
         let doomed = makeSubgraph()
         let live = makeSubgraph()
+        defer { withExtendedLifetime((doomed, live)) {} }
         let log = Log()
         let source = doomed.apply { Attribute(value: 5) }
         let rule = doomed.apply {
@@ -269,6 +270,7 @@ struct SubgraphDestructionTests {
     func aSurvivingInputCanBeSetAfterItsReaderIsDestroyed() {
         let live = makeSubgraph()
         let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
         let source = live.apply { Attribute(value: 1) }
         let reader = doomed.apply { Attribute(Reading { source.value }) }
         #expect(reader.value == 1)
@@ -280,6 +282,7 @@ struct SubgraphDestructionTests {
     @Test
     func weakAttributesAreNilAfterDestruction() {
         let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
         let doomed = makeSubgraph()
         let kept = live.apply { Attribute(value: 1) }
         let gone = doomed.apply { Attribute(value: 2) }
@@ -298,6 +301,7 @@ struct SubgraphDestructionTests {
     @Test
     func offsetAttributesGoWithTheSubgraphTheyWereCreatedIn() {
         let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
         let doomed = makeSubgraph()
         let whole = live.apply { Attribute(value: Pair(first: 3, second: Token())) }
         let part = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
@@ -312,6 +316,7 @@ struct SubgraphDestructionTests {
     func anIndirectAttributeFallsBackWhenItsSourceIsDestroyed() {
         let live = makeSubgraph()
         let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
         let indirect = live.apply { IndirectAttribute(source: Attribute(value: 7)) }
         indirect.source = doomed.apply { Attribute(value: 41) }
         #expect(indirect.value == 41)
@@ -326,6 +331,7 @@ struct SubgraphDestructionTests {
         let live = makeSubgraph()
         let sourceSubgraph = makeSubgraph()
         let indirectSubgraph = makeSubgraph()
+        defer { withExtendedLifetime((live, sourceSubgraph, indirectSubgraph)) {} }
         let log = Log()
         let source = makeProbe(in: sourceSubgraph, Probe(log: log))
         let indirect = indirectSubgraph.apply { IndirectAttribute(source: source) }
@@ -342,6 +348,7 @@ struct SubgraphDestructionTests {
     @Test
     func aDeinitializerRunningDuringAnAssignmentIsDeferred() {
         let subgraph = makeSubgraph()
+        defer { withExtendedLifetime(subgraph) {} }
         let log = Log()
         _ = makeProbe(in: subgraph, Probe(log: log))
         var destroysDuringAssignment = -1
@@ -373,6 +380,7 @@ struct SubgraphDestructionTests {
     func anEvaluationStartedDuringDestructionDefersTheRest() throws {
         let doomed = makeSubgraph()
         let live = makeSubgraph()
+        defer { withExtendedLifetime((doomed, live)) {} }
         let log = Log()
         let started = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
@@ -409,6 +417,7 @@ struct SubgraphDestructionTests {
     @Test
     func attributesCreatedForAnInvalidatedSubgraphAreDestroyed() {
         let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
         let doomed = makeSubgraph()
         let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
         doomed.invalidate()
@@ -447,6 +456,7 @@ struct SubgraphDestructionTests {
     @Test
     func aReleasedSubgraphIsForgottenByWhatWaitsToBeDestroyed() {
         let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
         let graph = graph
         var forgotten = false
         let rule = live.apply {
@@ -467,6 +477,7 @@ struct SubgraphDestructionTests {
     @Test
     func anOffsetMadeByARuleThatReleasedItsSubgraphIsDestroyed() {
         let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
         var owner: Subgraph? = makeSubgraph()
         let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
         var part: Attribute<Int>?
@@ -486,6 +497,7 @@ struct SubgraphDestructionTests {
     @Test
     func aCascadeKeepsTheValueBeingReturned() {
         let read = makeSubgraph()
+        defer { withExtendedLifetime(read) {} }
         let other = makeSubgraph()
         let log = Log()
         _ = makeProbe(in: other, Probe(log: Log(), onDestroy: { read.invalidate() }))
@@ -499,6 +511,7 @@ struct SubgraphDestructionTests {
         let live = makeSubgraph()
         let read = makeSubgraph()
         let other = makeSubgraph()
+        defer { withExtendedLifetime((live, read, other)) {} }
         let log = Log()
         let source = makeProbe(in: read, Probe(log: log))
         _ = makeProbe(in: other, Probe(log: Log(), onDestroy: { read.invalidate() }))
@@ -517,6 +530,7 @@ struct SubgraphDestructionTests {
     func aDestroyedRuleIsNotEvaluatedAgain() {
         let live = makeSubgraph()
         let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
         let source = live.apply { Attribute(value: 1) }
         let unread = doomed.apply { Attribute(Reading { 7 }) }
         var newer: Attribute<Token>?
@@ -542,6 +556,7 @@ struct SubgraphDestructionTests {
     func anOffsetMadeByARuleLivesAsLongAsTheRule() {
         let live = makeSubgraph()
         let reader = makeSubgraph()
+        defer { withExtendedLifetime((live, reader)) {} }
         let whole = live.apply { Attribute(value: Pair(first: 3, second: Token())) }
         var part: Attribute<Int>?
         let rule = live.apply {
@@ -559,6 +574,7 @@ struct SubgraphDestructionTests {
     @Test
     func aWeakOffsetOfADestroyedSourceIsNil() {
         let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
         let doomed = makeSubgraph()
         let whole = doomed.apply { Attribute(value: Pair(first: 1, second: Token())) }
         let part = live.apply { whole.unsafeOffset(at: 0, as: Int.self) }
@@ -673,6 +689,7 @@ struct SubgraphDestructionTests {
     func aStrongReadOfADestroyedAttributeGivesItsLastValue() {
         let live = makeSubgraph()
         let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
         let gone = doomed.apply { Attribute(value: 5) }
         let reader = live.apply { Attribute(Reading { gone.value }) }
         #expect(reader.value == 5)
@@ -686,6 +703,7 @@ struct SubgraphDestructionTests {
     func aDestroyedRuleKeepsItsLastValueAndDoesNotRunAgain() {
         let live = makeSubgraph()
         let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
         let source = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
         var runs = 0
         let rule = doomed.apply {
@@ -726,6 +744,7 @@ struct SubgraphDestructionTests {
     @Test
     func aDestroyedReaderStopsObservingItsInput() {
         let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
         let doomed = makeSubgraph()
         let source = live.apply { Attribute(value: 1) }
         let reader = doomed.apply { Attribute(Reading { source.value }) }
@@ -744,6 +763,7 @@ struct SubgraphDestructionTests {
     func whatARuleBuildsInAnAppliedSubgraphGoesWithIt() {
         let live = makeSubgraph()
         let child = makeSubgraph()
+        defer { withExtendedLifetime((live, child)) {} }
         let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
         var made: [AnyWeakAttribute] = []
         let container = live.apply {
@@ -766,6 +786,7 @@ struct SubgraphDestructionTests {
     @Test
     func whatADoomedRuleBuildsInALiveSubgraphSurvivesIt() {
         let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
         let doomed = makeSubgraph()
         let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
         var made: [AnyWeakAttribute] = []
@@ -790,6 +811,7 @@ struct SubgraphDestructionTests {
     func whatARuleBuildsInTheAppliedCurrentSubgraphSurvivesTheRule(nested: Bool) {
         let scope = makeSubgraph()
         let other = makeSubgraph()
+        defer { withExtendedLifetime(other) {} }
         let child = makeSubgraph()
         var frame: Attribute<Int>?
         let rule = child.apply {
@@ -813,6 +835,7 @@ struct SubgraphDestructionTests {
     @Test
     func anApplyLeavesTheRuleTheOwnerOfWhatFollows() {
         let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
         let doomed = makeSubgraph()
         var cached: Attribute<Int>?
         let rule = doomed.apply {
@@ -834,6 +857,7 @@ struct SubgraphDestructionTests {
         var cached: Attribute<Int>?
         do {
             let reader = makeSubgraph()
+            defer { withExtendedLifetime(reader) {} }
             let rule = owner.apply {
                 Attribute(Reading {
                     cached = Attribute(value: 3)
@@ -852,6 +876,7 @@ struct SubgraphDestructionTests {
         let live = makeSubgraph()
         let reader = makeSubgraph()
         let other = makeSubgraph()
+        defer { withExtendedLifetime((live, other)) {} }
         let whole = live.apply { Attribute(value: Pair(first: 3, second: Token())) }
         let constant = other.apply { Attribute(Reading { 1 }) }
         var value: Attribute<Int>?
@@ -883,6 +908,7 @@ struct SubgraphDestructionTests {
         let live = makeSubgraph()
         let other = makeSubgraph()
         let child = makeSubgraph()
+        defer { withExtendedLifetime((live, other, child)) {} }
         let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
         var cached: Attribute<Int>?
         var built: AnyWeakAttribute?
@@ -914,6 +940,7 @@ struct SubgraphDestructionTests {
     func aRuleThatRunsAnotherRulesBodyKeepsItsOwner() {
         let live = makeSubgraph()
         let reader = makeSubgraph()
+        defer { withExtendedLifetime((live, reader)) {} }
         let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
         let handled = live.apply { Attribute(Reading { 2 }) }
         let posted = DispatchSemaphore(value: 0)
@@ -1012,6 +1039,7 @@ struct SubgraphDestructionTests {
     func aDestroyedDependencyIsSkipped() {
         let live = makeSubgraph()
         let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
         let indirect = live.apply { IndirectAttribute(source: Attribute(value: 7)) }
         indirect.dependency = doomed.apply { Attribute(value: 0).identifier }
         doomed.invalidate()

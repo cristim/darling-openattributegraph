@@ -782,6 +782,7 @@ struct ChangedInputTests {
             let source = Attribute(value: 1)
             let trigger = Attribute(value: 1)
             let doomed = Subgraph(graph: graph)
+            defer { withExtendedLifetime(doomed) {} }
             let input = doomed.apply { Attribute(value: 1) }
             let invalidating = Attribute(InvalidatingRule(source: source, doomed: doomed))
             let rule = Attribute(SometimesReadingRule(input: invalidating, trigger: trigger, log: log))
@@ -804,6 +805,7 @@ struct ChangedInputTests {
             let source = Attribute(value: Pair(first: 1, second: 1))
             let trigger = Attribute(value: 1)
             let children = [Subgraph(graph: graph), Subgraph(graph: graph)]
+            defer { withExtendedLifetime(children) {} }
             let offsets = children.map { $0.apply { source.unsafeOffset(at: 0, as: Int.self) } }
             let current = Current(offsets[0])
             let rule = Attribute(SwitchingRule(current: current, trigger: trigger, log: log))

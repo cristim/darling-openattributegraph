@@ -724,6 +724,7 @@ struct ReadRecorderTests {
         Subgraph(graph: graph).apply {
             let source = Attribute(value: 1)
             let applied = Subgraph(graph: graph)
+            defer { withExtendedLifetime(applied) {} }
             let rule = Attribute(BodyRule { applied.apply { source.value } })
             #expect(rule.value == 1)
 

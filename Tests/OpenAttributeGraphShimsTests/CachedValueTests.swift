@@ -110,6 +110,7 @@ struct CachedValueTests {
             let cached = DoubleRule(source: Attribute(value: 1), log: Log())
             let reading = Subgraph(graph: graph)
             let owning = Subgraph(graph: graph)
+            defer { withExtendedLifetime(owning) {} }
             let owner = owning.apply { Attribute(value: 0) }
             let rule = reading.apply { Attribute(OwnerReadingRule(cached: cached, owner: owner.identifier)) }
             owning.apply { #expect(rule.value == 2) }

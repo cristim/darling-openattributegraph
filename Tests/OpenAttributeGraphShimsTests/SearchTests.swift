@@ -77,6 +77,7 @@ struct SearchTests {
     func followsOutputsIntoOtherSubgraphsAndSkipsDestroyedOnes() {
         let graph = Graph()
         let parent = Subgraph(graph: graph)
+        defer { withExtendedLifetime(parent) {} }
         let child = Subgraph(graph: graph)
         let source = parent.apply { Attribute(value: 1) }
         let reader = child.apply { sum(source) }
@@ -165,6 +166,7 @@ struct SearchTests {
         let otherGraph = Graph()
         let subgraph = Subgraph(graph: graph)
         let other = Subgraph(graph: otherGraph)
+        defer { withExtendedLifetime((graph, otherGraph, subgraph, other)) {} }
         let source = subgraph.apply { Attribute(value: 1) }
         let reader = other.apply { sum(source) }
         #expect(reader.value == 1)
