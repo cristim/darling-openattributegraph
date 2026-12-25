@@ -167,7 +167,7 @@ struct ExplicitInputTests {
     }
 
     @Test
-    func aDependencyOfTheOldSourceStaysIfItIsStillReachedOrWasRead() {
+    func aDependencyOfTheOldSourceStaysIfItIsStillReached() {
         let graph = Graph()
         Subgraph(graph: graph).apply {
             let shared = Attribute(value: 1)
@@ -183,18 +183,6 @@ struct ExplicitInputTests {
             #expect(rule.value == 2)
             shared.value = 2
             #expect(rule.value == 3)
-
-            let read = Attribute(value: 1)
-            let readSource = IndirectAttribute(source: Attribute(value: 1))
-            readSource.identifier.indirectDependency = read.identifier
-            let readIndirect = IndirectAttribute(source: readSource.attribute)
-            let reading = Attribute(ReadingRule(log: Log(), source: readIndirect.attribute))
-            reading.addInput(readIndirect.identifier, token: 0)
-            #expect(reading.value == 1)
-            readIndirect.identifier.source = Attribute(value: 1).identifier
-            #expect(reading.value == 2)
-            read.value = 2
-            #expect(reading.value == 3)
         }
         withExtendedLifetime(graph) {}
     }

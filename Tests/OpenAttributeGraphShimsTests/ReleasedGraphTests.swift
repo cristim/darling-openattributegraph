@@ -8,6 +8,11 @@ import Testing
 
 private let flagged = AnyAttribute.Flags(rawValue: 1 << 0)
 
+// The only strong reference to a graph, which a test drops.
+private final class Host {
+    var graph: Graph? = Graph()
+}
+
 private final class Token {
     let onDeinit: () -> Void
 
@@ -71,9 +76,9 @@ struct ReleasedGraphTests {
     // Needs the address sanitizer to fail: the deinitializer runs after the release has passed over the attributes.
     @Test
     func anAttributeMadeWhileItsGraphIsReleasedDoesNotPointAtIt() {
-        var graph: Graph? = Graph()
-        let doomed = Subgraph(graph: graph!)
-        let survivor = Subgraph(graph: graph!)
+        let host = Host()
+        let doomed = Subgraph(graph: host.graph!)
+        let survivor = Subgraph(graph: host.graph!)
         defer { withExtendedLifetime((doomed, survivor)) {} }
         var made: Attribute<Int>?
         var token: Token? = Token {
@@ -84,7 +89,7 @@ struct ReleasedGraphTests {
         // The value is kept until the graph goes.
         doomed.invalidate()
         #expect(made == nil)
-        graph = nil
+        host.graph = nil
 
         #expect(made?.value == 1)
         made?.invalidateValue()
