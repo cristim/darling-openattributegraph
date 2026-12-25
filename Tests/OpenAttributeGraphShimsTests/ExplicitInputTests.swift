@@ -7,6 +7,7 @@ import Testing
 
 private final class Log {
     var evaluations = 0
+    var changed: [Bool] = []
 }
 
 private struct CountingRule: StatefulRule {
@@ -15,6 +16,33 @@ private struct CountingRule: StatefulRule {
     let log: Log
 
     mutating func updateValue() {
+        log.evaluations += 1
+        value = log.evaluations
+    }
+}
+
+private struct ReadingRule: StatefulRule {
+    typealias Value = Int
+
+    let log: Log
+    let source: Attribute<Int>
+
+    mutating func updateValue() {
+        _ = source.value
+        log.evaluations += 1
+        value = log.evaluations
+    }
+}
+
+private struct AskingRule: StatefulRule {
+    typealias Value = Int
+
+    let log: Log
+    let trigger: Attribute<Int>
+
+    mutating func updateValue() {
+        log.changed.append(Graph.anyInputsChanged(excluding: [trigger.identifier]))
+        _ = trigger.value
         log.evaluations += 1
         value = log.evaluations
     }
@@ -155,6 +183,55 @@ struct ExplicitInputTests {
             #expect(rule.value == 2)
             shared.value = 2
             #expect(rule.value == 3)
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    // The indirect input leads to the rule by its dependency, then by its source.
+    @Test
+    func aRuleIsNoInputOfItself() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            for bySource in [false, true] {
+                let trigger = Attribute(value: 0)
+                let indirect = IndirectAttribute(source: Attribute(value: 1))
+                let log = Log()
+                let rule = Attribute(AskingRule(log: log, trigger: trigger))
+                if !bySource { indirect.identifier.indirectDependency = rule.identifier }
+                rule.addInput(indirect.identifier, token: 0)
+                #expect(rule.value == 1)
+                if bySource { indirect.identifier.source = rule.identifier }
+
+                for value in 1 ... 2 {
+                    trigger.value = value
+                    #expect(rule.value == value + 1)
+                }
+                #expect(log.changed.dropFirst() == [false, false])
+            }
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    // While the source is the rule itself, its own record is the only one of the input.
+    @Test(arguments: [false, true])
+    func anInputThatLedBackToTheRuleFollowsTheNextSource(reads: Bool) {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let indirect = IndirectAttribute(source: Attribute(value: 1))
+            let next = Attribute(value: 1)
+            let log = Log()
+            let rule = reads
+                ? Attribute(ReadingRule(log: log, source: indirect.projectedValue))
+                : Attribute(CountingRule(log: log))
+            if !reads { rule.addInput(indirect.identifier, token: 0) }
+            #expect(rule.value == 1)
+            indirect.identifier.source = rule.identifier
+            #expect(rule.value == 2)
+            indirect.identifier.source = next.identifier
+            #expect(rule.value == 3)
+
+            next.value = 2
+            #expect(rule.value == 4)
         }
         withExtendedLifetime(graph) {}
     }

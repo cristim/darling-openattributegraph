@@ -1065,7 +1065,9 @@ std::vector<std::pair<StoredAttribute *, ObservedGeneration *>> inputs_locked(co
     for (size_t index = 0; index < count; ++index) excluded.push_back(read_key(excluded_inputs[index]));
     std::vector<std::pair<StoredAttribute *, ObservedGeneration *>> inputs;
     for (const auto &[entry, observer] : owner->inputs) {
-        if (entry->subgraphInvalid) continue;
+        // A rule whose indirect input leads back to it has a record of itself, which a later source moves on. It is no
+        // change to ask about: every value the rule sets would be one.
+        if (entry == owner || entry->subgraphInvalid) continue;
         if (std::find(excluded.begin(), excluded.end(), observer->key) != excluded.end()) continue;
         inputs.emplace_back(entry, observer);
     }
