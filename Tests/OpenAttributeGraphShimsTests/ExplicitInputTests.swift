@@ -104,4 +104,58 @@ struct ExplicitInputTests {
         }
         withExtendedLifetime(graph) {}
     }
+
+    // The first source has a dependency, the second has none.
+    @Test
+    func aNewSourceEndsTheDependenciesOfTheOldOne() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let dependency = Attribute(value: 1)
+            let source = IndirectAttribute(source: Attribute(value: 1))
+            source.identifier.indirectDependency = dependency.identifier
+            let other = Attribute(value: 1)
+            let indirect = IndirectAttribute(source: source.projectedValue)
+            let log = Log()
+            let rule = Attribute(CountingRule(log: log))
+            rule.addInput(indirect.identifier, token: 0)
+            #expect(rule.value == 1)
+
+            for value in 2 ... 4 {
+                indirect.identifier.source = other.identifier
+                _ = rule.value
+                let runs = log.evaluations
+                dependency.value = value
+                _ = rule.value
+                #expect(log.evaluations == runs)
+                indirect.identifier.source = source.identifier
+                _ = rule.value
+            }
+            let runs = log.evaluations
+            dependency.value = 5
+            _ = rule.value
+            #expect(log.evaluations == runs + 1)
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    @Test
+    func aDependencyOfTheOldSourceStaysIfItIsStillReached() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let shared = Attribute(value: 1)
+            let source = IndirectAttribute(source: Attribute(value: 1))
+            source.identifier.indirectDependency = shared.identifier
+            let indirect = IndirectAttribute(source: source.projectedValue)
+            indirect.identifier.indirectDependency = shared.identifier
+            let log = Log()
+            let rule = Attribute(CountingRule(log: log))
+            rule.addInput(indirect.identifier, token: 0)
+            #expect(rule.value == 1)
+            indirect.identifier.source = Attribute(value: 1).identifier
+            #expect(rule.value == 2)
+            shared.value = 2
+            #expect(rule.value == 3)
+        }
+        withExtendedLifetime(graph) {}
+    }
 }
