@@ -3,6 +3,7 @@
 //  OpenAttributeGraphCxx
 
 #include <OpenAttributeGraph/OAGAttribute.h>
+#include <OpenAttributeGraph/OAGComparison.h>
 #include <OpenAttributeGraph/OAGSubgraph.h>
 #include <OpenAttributeGraphCxx/Attribute/AttributeID.hpp>
 #include <OpenAttributeGraphCxx/Graph/Graph.hpp>
@@ -126,18 +127,53 @@ struct TakenValue {
     }
 };
 
+TakenValue allocate_value(const OAG::swift::metadata *type) {
+    const auto *witnesses = type->getValueWitnesses();
+    TakenValue value;
+    value.type = type;
+    if (posix_memalign(&value.buffer, std::max<size_t>(witnesses->getAlignment(), sizeof(void *)),
+                       std::max<size_t>(witnesses->getStride(), 1)) != 0) {
+        OAG::precondition_failure("attribute value allocation failure");
+    }
+    return value;
+}
+
+TakenValue take_value(const OAG::swift::metadata *type, void *storage) {
+    TakenValue taken = allocate_value(type);
+    type->vw_initializeWithTake(reinterpret_cast<swift::OpaqueValue *>(taken.buffer),
+                                reinterpret_cast<swift::OpaqueValue *>(storage));
+    return taken;
+}
+
+TakenValue copy_value(const OAG::swift::metadata *type, void *storage) {
+    TakenValue copy = allocate_value(type);
+    type->vw_initializeWithCopy(reinterpret_cast<swift::OpaqueValue *>(copy.buffer),
+                                reinterpret_cast<swift::OpaqueValue *>(storage));
+    return copy;
+}
+
 // Called with attributeLock held. Moves the value of the attribute out (the attribute has no value afterwards).
 TakenValue take_value_locked(StoredAttribute *entry) {
-    TakenValue taken;
-    if (!entry->hasValue) return taken;
-    const size_t size = std::max<size_t>(entry->type->getValueWitnesses()->getStride(), 1);
-    taken.type = entry->type;
-    taken.buffer = malloc(size);
-    if (taken.buffer == nullptr) OAG::precondition_failure("attribute value allocation failure");
-    entry->type->vw_initializeWithTake(reinterpret_cast<swift::OpaqueValue *>(taken.buffer),
-                                       reinterpret_cast<swift::OpaqueValue *>(entry->storage));
+    if (!entry->hasValue) return {};
     entry->hasValue = false;
-    return taken;
+    return take_value(entry->type, entry->storage);
+}
+
+// Where the value of an attribute is stored: offset and indirect attributes use the storage of their source.
+struct ValuePlace {
+    StoredAttribute *owner;
+    void *address;
+};
+
+// Called with attributeLock held.
+ValuePlace find_value_place(OAGAttribute attribute) {
+    uint64_t offset = 0;
+    auto *owner = findAttribute(attribute);
+    while (owner != nullptr && owner->parent != OAGAttributeNil) {
+        offset += owner->offset;
+        owner = findAttribute(owner->parent);
+    }
+    return {owner, owner != nullptr ? static_cast<char *>(owner->storage) + offset : nullptr};
 }
 
 // Called with attributeLock held.
@@ -373,6 +409,13 @@ void OAGGraphSetIndirectAttribute(OAGAttribute attribute1, OAGAttribute attribut
     pthread_mutex_unlock(&attributeLock);
 }
 
+namespace {
+// The mode that External, the body of an attribute set from outside, declares.
+bool is_equal_value(const void *lhs, const void *rhs, OAGTypeID type) {
+    return OAGCompareValues(lhs, rhs, type, OAGComparisonOptionsComparisonModeEquatableAlways);
+}
+}
+
 OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * value) {
     const bool isRule = (index & 1) != 0;
     auto *type = reinterpret_cast<const OAG::swift::metadata *>(
@@ -482,37 +525,54 @@ const OAGValue OAGGraphGetValue(OAGAttribute attribute, OAGValueOptions options,
 }
 
 bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type) {
+    if (value == nullptr) return false;
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute);
-    const OAGAttribute parent = entry != nullptr ? entry->parent : OAGAttributeNil;
-    if (parent != OAGAttributeNil) {
+    const bool isPart = entry != nullptr && entry->parent != OAGAttributeNil;
+    if (isPart) {
+        // Evaluates the source, which has to have a value for a part of it to be set.
         pthread_mutex_unlock(&attributeLock);
-        const OAGValue destination = OAGGraphGetValue(attribute, 0, type);
-        if (destination.value == nullptr || value == nullptr) return false;
-        auto *metadata = reinterpret_cast<const OAG::swift::metadata *>(type);
-        metadata->vw_assignWithCopy(
-            reinterpret_cast<swift::OpaqueValue *>(const_cast<void *>(destination.value)),
-            reinterpret_cast<swift::OpaqueValue *>(const_cast<void *>(value)));
-        return true;
+        if (OAGGraphGetValue(attribute, 0, type).value == nullptr) return false;
+        pthread_mutex_lock(&attributeLock);
     }
-    if (entry == nullptr || reinterpret_cast<OAGTypeID>(entry->type) != type || value == nullptr) {
+    ValuePlace place = find_value_place(attribute);
+    auto *owner = place.owner;
+    if (owner == nullptr || (isPart ? !owner->hasValue : reinterpret_cast<OAGTypeID>(owner->type) != type)) {
         pthread_mutex_unlock(&attributeLock);
         return false;
     }
-    auto *destination = reinterpret_cast<swift::OpaqueValue *>(entry->storage);
-    auto *source = reinterpret_cast<swift::OpaqueValue *>(const_cast<void *>(value));
-    if (entry->hasValue && source == destination) {
-        ++entry->generation;
-        invalidateObservers(entry);
+    if (owner->hasValue && value == place.address) {
+        ++owner->generation;
+        invalidateObservers(owner);
         pthread_mutex_unlock(&attributeLock);
         return true;
     }
+    auto *metadata = reinterpret_cast<const OAG::swift::metadata *>(type);
+    // The output of a running rule always counts as a change.
+    if (owner->hasValue && !owner->updating) {
+        // An == can use the graph, also to change this attribute: compare a copy without the lock.
+        TakenValue current = copy_value(metadata, place.address);
+        const uint64_t generation = owner->generation;
+        pthread_mutex_unlock(&attributeLock);
+        const bool isEqual = is_equal_value(current.buffer, value, type);
+        current.destroy();
+        pthread_mutex_lock(&attributeLock);
+        place = find_value_place(attribute);
+        // The value can be gone, or the attribute can have another source now.
+        if (place.owner != owner || (isPart && !owner->hasValue) ||
+            (isEqual && owner->hasValue && owner->generation == generation)) {
+            pthread_mutex_unlock(&attributeLock);
+            return false;
+        }
+    }
     // Assigning is taking the old value out, copying the new one in and destroying the old one after the unlock.
-    TakenValue replaced = take_value_locked(entry);
-    entry->type->vw_initializeWithCopy(destination, source);
-    entry->hasValue = true;
-    ++entry->generation;
-    invalidateObservers(entry);
+    TakenValue replaced;
+    if (owner->hasValue) replaced = take_value(metadata, place.address);
+    metadata->vw_initializeWithCopy(reinterpret_cast<swift::OpaqueValue *>(place.address),
+                                    reinterpret_cast<swift::OpaqueValue *>(const_cast<void *>(value)));
+    owner->hasValue = true;
+    ++owner->generation;
+    invalidateObservers(owner);
     pthread_mutex_unlock(&attributeLock);
     replaced.destroy();
     // No invalidation callback here: setting an input only dirties the rules that read it. The callback asks the host
