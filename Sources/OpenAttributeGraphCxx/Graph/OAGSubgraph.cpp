@@ -18,9 +18,11 @@
 // Implemented with the attributes (OAGAttribute.cpp).
 std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs, OAGAttributeFlags flags,
                                                    bool onlyDirty);
-void OAGAttributesInvalidateSubgraph(OAGSubgraphRef subgraph);
+void OAGAttributesInvalidateSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs);
 void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph);
 OAGTypeID OAGAttributeValueType(OAGAttribute attribute);
+extern "C" void *swift_retain(void *object);
+extern "C" void swift_release(void *object);
 
 namespace {
 // The tree of subgraphs. A parent does not own its children: it only lists the ones that were added to it (they are
@@ -30,10 +32,43 @@ struct SubgraphLinks {
     std::vector<OAGSubgraphRef> parents;
     std::vector<uint8_t> childTags;
     bool invalid = false;
+    // Of the graph context it was created in. The address of a context can be reused, this cannot.
+    OAGUniqueID contextID = 0;
+    // In the order they were added.
+    std::vector<OAGObserverID> observerIDs;
+};
+
+// An observer that neither ran nor was removed. It owns a reference to the closure context, as Swift passes the
+// closure unretained.
+struct Observer {
+    OAGSubgraphRef subgraph;
+    OAG::ClosureFunction<void> closure;
 };
 
 pthread_mutex_t linksLock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<OAGSubgraphRef, SubgraphLinks> links;
+std::unordered_map<OAGObserverID, Observer> observers;
+
+// Removes the observer and, unless it is gone already, calls it if `run` and releases it. Both without linksLock: the
+// closure and the deinitializers of its context may use the graph.
+void end_observer(OAGObserverID observerID, bool run) {
+    pthread_mutex_lock(&linksLock);
+    auto it = observers.find(observerID);
+    if (it == observers.end()) {
+        pthread_mutex_unlock(&linksLock);
+        return;
+    }
+    const OAG::ClosureFunction<void> closure = it->second.closure;
+    auto owner = links.find(it->second.subgraph);
+    if (owner != links.end()) {
+        auto &ids = owner->second.observerIDs;
+        ids.erase(std::remove(ids.begin(), ids.end(), observerID), ids.end());
+    }
+    observers.erase(it);
+    pthread_mutex_unlock(&linksLock);
+    if (run) closure();
+    if (closure.context() != nullptr) swift_release(const_cast<void *>(closure.context()));
+}
 
 // Called with linksLock held.
 void unlink_parent_locked(OAGSubgraphRef parent, OAGSubgraphRef child) {
@@ -74,11 +109,14 @@ std::vector<OAGSubgraphRef> subtree_locked(OAGSubgraphRef root) {
     return result;
 }
 
-// Marks the subgraph and the subgraphs below it invalid and detaches them. Safe to call for a subgraph that is gone.
-void invalidate_subtree(OAGSubgraphRef root) {
+// Marks the subgraphs that `roots_locked` names and those below them invalid and detaches them. It is called with
+// linksLock held, which is kept until all are marked. Safe for a subgraph that is gone.
+template <typename Roots>
+void invalidate_subtrees(Roots roots_locked) {
     std::vector<OAGSubgraphRef> doomed;
+    std::vector<OAGObserverID> due;
     pthread_mutex_lock(&linksLock);
-    std::vector<OAGSubgraphRef> pending{root};
+    std::vector<OAGSubgraphRef> pending = roots_locked();
     while (!pending.empty()) {
         OAGSubgraphRef subgraph = pending.back();
         pending.pop_back();
@@ -93,12 +131,20 @@ void invalidate_subtree(OAGSubgraphRef root) {
         for (OAGSubgraphRef parent : parents) unlink_parent_locked(parent, subgraph);
         links[subgraph].children.clear();
         links[subgraph].childTags.clear();
+        const auto &ids = links[subgraph].observerIDs;
+        due.insert(due.end(), ids.begin(), ids.end());
     }
     pthread_mutex_unlock(&linksLock);
+    OAGAttributesInvalidateSubgraphs(doomed);
     for (OAGSubgraphRef subgraph : doomed) {
-        OAGAttributesInvalidateSubgraph(subgraph);
         if (subgraph->subgraph != nullptr) subgraph->subgraph->setInvalid(true);
     }
+    // By identifier: an observer may remove others, or release a subgraph of the list.
+    for (OAGObserverID observerID : due) end_observer(observerID, true);
+}
+
+void invalidate_subtree(OAGSubgraphRef root) {
+    invalidate_subtrees([root] { return std::vector<OAGSubgraphRef>{root}; });
 }
 }
 
@@ -136,6 +182,17 @@ CFRuntimeClass &subgraph_type_id() {
 }
 }
 
+// The subgraphs of a graph context leave with it.
+void OAGSubgraphsInvalidateContext(OAGUniqueID contextID) {
+    invalidate_subtrees([contextID] {
+        std::vector<OAGSubgraphRef> roots;
+        for (const auto &[subgraph, link] : links) {
+            if (!link.invalid && link.contextID == contextID) roots.push_back(subgraph);
+        }
+        return roots;
+    });
+}
+
 CFTypeID OAGSubgraphGetTypeID() {
     static CFTypeID type = _CFRuntimeRegisterClass(&subgraph_type_id());
     return type;
@@ -160,7 +217,7 @@ OAGSubgraphRef OAGSubgraphCreate2(OAGGraphRef cf_graph, OAGAttribute attribute) 
     }
     cf_subgrah->subgraph = new OAG::Subgraph((OAG::SubgraphObject *)cf_subgrah, context, attribute);
     pthread_mutex_lock(&linksLock);
-    links[cf_subgrah] = SubgraphLinks();
+    links[cf_subgrah].contextID = context.get_id();
     pthread_mutex_unlock(&linksLock);
     return cf_subgrah;
 }
@@ -350,19 +407,21 @@ bool OAGSubgraphIsDirty(OAGSubgraphRef cf_subgraph, OAGAttributeFlags flags) {
 OAGObserverID OAGSubgraphAddObserver(OAGSubgraphRef cf_subgraph,
                                  const void (*function)(const void * _Nullable context OAG_SWIFT_CONTEXT) OAG_SWIFT_CC(swift),
                                  const void * _Nullable context) {
-    OAG::Subgraph *subgraph = cf_subgraph->subgraph;
-    if (subgraph == nullptr) {
-        OAG::precondition_failure("accessing invalidated subgraph");
+    const OAGObserverID observerID = static_cast<OAGObserverID>(OAGMakeUniqueID());
+    pthread_mutex_lock(&linksLock);
+    auto it = links.find(cf_subgraph);
+    // GUESS: an observer added to an invalid subgraph never runs.
+    if (it != links.end() && !it->second.invalid) {
+        if (context != nullptr) swift_retain(const_cast<void *>(context));
+        it->second.observerIDs.push_back(observerID);
+        observers.emplace(observerID, Observer{cf_subgraph, OAG::ClosureFunction<void>(function, context)});
     }
-    return subgraph->add_observer(OAG::ClosureFunction<void>(function, context));
+    pthread_mutex_unlock(&linksLock);
+    return observerID;
 }
 
 void OAGSubgraphRemoveObserver(OAGSubgraphRef cf_subgraph, OAGObserverID observerID) {
-    OAG::Subgraph *subgraph = cf_subgraph->subgraph;
-    if (subgraph == nullptr) {
-        return;
-    }
-    subgraph->remove_observer(observerID);
+    end_observer(observerID, false);
 }
 
 #if !OAG_TARGET_OS_WASI

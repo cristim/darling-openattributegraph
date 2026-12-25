@@ -11,6 +11,8 @@
 
 // Implemented with the attributes (OAGAttribute.cpp).
 void OAGAttributesForgetGraph(OAGGraphRef graph);
+// Implemented with the subgraphs (OAGSubgraph.cpp).
+void OAGSubgraphsInvalidateContext(OAGUniqueID contextID);
 
 OAGGraphRef OAGGraphCreate() {
     return OAGGraphCreateShared(nullptr);
@@ -126,6 +128,11 @@ void OAGGraphInvalidate(OAGGraphRef graph) {
     if (graph->context.isInvalid()) {
         return;
     }
+    OAGSubgraphsInvalidateContext(graph->context.get_id());
+    // An observer may have invalidated the graph already.
+    if (graph->context.isInvalid()) {
+        return;
+    }
     graph->context.~Context();
     graph->context.setInvalid(true);
 }
@@ -218,3 +225,17 @@ bool OAGGraphBeginDeferringSubgraphInvalidation(OAGGraphRef graph) {
 void OAGGraphEndDeferringSubgraphInvalidation(OAGGraphRef graph, bool was_deferring) {
     // TODO
 }
+
+#if OAG_TARGET_OS_DARWIN
+malloc_zone_t *OAGGraphExternalMallocZone(void) {
+    return malloc_default_zone();
+}
+
+malloc_zone_t *OAGGraphVMRegionMallocZone(void) {
+    return malloc_default_zone();
+}
+
+const void *OAGMallocZoneGetCurrentSwiftMetadata(void) {
+    return nullptr;
+}
+#endif

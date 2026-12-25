@@ -528,6 +528,10 @@ OAGAttribute OAGGraphCreateIndirectAttribute2(OAGAttribute attribute, uint64_t s
     return create_indirect_attribute(attribute, std::optional(size));
 }
 
+OAGAttribute OAGGraphCreateIndirectAttribute3(OAGAttribute attribute, uint64_t size) {
+    return create_indirect_attribute(attribute, std::optional(size));
+}
+
 OAGAttributeFlags OAGGraphGetFlags(OAGAttribute attribute) {
     const OAG::AttributeID id = OAG::AttributeID(attribute);
     id.checkIsDirect();
@@ -567,10 +571,13 @@ std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraph
     return result;
 }
 
-void OAGAttributesInvalidateSubgraph(OAGSubgraphRef subgraph) {
+// One pass over the attributes, however many subgraphs go.
+void OAGAttributesInvalidateSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs) {
+    if (subgraphs.empty()) return;
+    const std::unordered_set<OAGSubgraphRef> doomed(subgraphs.begin(), subgraphs.end());
     pthread_mutex_lock(&attributeLock);
     for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-        if (entry->subgraph == subgraph) entry->subgraphInvalid = true;
+        if (doomed.count(entry->subgraph) != 0) entry->subgraphInvalid = true;
     }
     pthread_mutex_unlock(&attributeLock);
 }
@@ -713,6 +720,14 @@ const void *address_of_value(const void *value, const OAG::swift::metadata *type
     if (value != nullptr || type == nullptr || type->getValueWitnesses()->getSize() != 0) return value;
     return reinterpret_cast<const void *>(static_cast<uintptr_t>(type->getValueWitnesses()->getAlignment()));
 }
+}
+
+void OAGGraphSetIndirectAttribute2(OAGAttribute attribute, OAGAttribute source) {
+    OAGGraphSetIndirectAttribute(attribute, source);
+}
+
+void OAGGraphResetIndirectAttribute(OAGAttribute attribute) {
+    OAGGraphSetIndirectAttribute(attribute, OAGAttributeNil);
 }
 
 OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * value) {
