@@ -95,6 +95,21 @@ public:
 
     void append_description(CFMutableStringRef description) const OAG_NOEXCEPT;
 }; /* OAG::swift::metadata */
+
+/// A copy of an enum value, projected to its payload so that the original is not modified.
+class payload_copy {
+    const field &_case;
+    alignas(16) unsigned char _inline[64];
+    size_t _alignment;
+    void *_buffer;
+
+public:
+    payload_copy(const metadata *type, const field &enum_case, const void *value);
+    ~payload_copy();
+    payload_copy(const payload_copy &) = delete;
+
+    const unsigned char *data() const { return static_cast<const unsigned char *>(_buffer); }
+};
 } /* OAG::swift */
 } /* OAG */
 
