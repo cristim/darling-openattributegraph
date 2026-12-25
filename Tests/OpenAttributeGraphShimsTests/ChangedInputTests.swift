@@ -81,20 +81,6 @@ private struct CountingBody: _AttributeBody {
     }
 }
 
-// The thread drops its reference before withoutActuallyEscaping checks that none is left.
-private func runOnAnotherThread(_ run: () -> Void) {
-    withoutActuallyEscaping(run) { run in
-        nonisolated(unsafe) var body: (() -> Void)? = run
-        let finished = DispatchSemaphore(value: 0)
-        Thread {
-            body?()
-            body = nil
-            finished.signal()
-        }.start()
-        finished.wait()
-    }
-}
-
 private struct DoubleRule: Rule {
     typealias Value = Int
 
