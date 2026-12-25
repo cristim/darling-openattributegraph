@@ -226,7 +226,8 @@ std::string unqualified(const std::string &name) {
         // A constraint on an existential names its associated type as Self.Module.Protocol.Name.
         bool starts_path = i == 0 || name[i - 1] != '.' || after_self;
         after_self = name.compare(i, end - i, "Self") == 0;
-        bool is_module = starts_path && end < name.size() && name[end] == '.' && !after_self;
+        bool is_module = starts_path && end < name.size() && name[end] == '.' && !after_self &&
+            name.compare(i, end - i, "Any") != 0; // Any.Type and Any...
         if (is_module) {
             i = end + 1;
         } else {

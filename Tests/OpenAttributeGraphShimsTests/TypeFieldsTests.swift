@@ -232,12 +232,16 @@ struct TypeFieldsTests {
         #expect(Metadata(((inout Int) throws -> [Empty]).self).description == "(inout Int) throws -> Array<Empty>")
         #expect(Metadata((any P & Q).self).description == "P & Q")
         #expect(Metadata(Any.self).description == "Any")
+        #expect(Metadata(Any.Type.self).description == "Any.Type")
+        #expect(Metadata([Any.Type].self).description == "Array<Any.Type>")
         #expect(Metadata((any Primary<Int>).self).description == "any Primary<Self.Primary.Element == Int>")
         #expect(Metadata(MySelf.Inner.Deep.self).description == "MySelf.Inner.Deep")
         #expect(Metadata(Int.Type.self).description == "Int.Type")
         #expect(Metadata(Int.InExtension.self).description == "Int.InExtension")
         func variadic(_: Int...) {}
         #expect(Metadata(type(of: variadic)).description == "(Int...) -> ()")
+        func variadicAny(_: Any...) {}
+        #expect(Metadata(type(of: variadicAny)).description == "(Any...) -> ()")
     }
 
     @Test
