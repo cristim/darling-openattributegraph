@@ -616,12 +616,10 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
         ObservedGeneration *next = target->next;
         const bool explicitInput = target->explicitInput || observer->explicitInput;
         const uint64_t handed = std::max(target->handed, observer->handed);
-        const uint64_t readItself = std::max(target->readItself, observer->readItself);
         *target = *observer;
         target->next = next;
         target->explicitInput = explicitInput;
         target->handed = handed;
-        target->readItself = readItself;
         // No attribute reaches this generation.
         target->read.generation = target->known.generation = UINT64_MAX;
         target->read.previousGeneration = target->known.previousGeneration = UINT64_MAX;
