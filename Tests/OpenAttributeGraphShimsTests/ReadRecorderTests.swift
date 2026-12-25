@@ -202,19 +202,6 @@ private struct SilentRule: StatefulRule {
     }
 }
 
-private struct OnceRule: StatefulRule {
-    typealias Value = Int
-
-    @Attribute var source: Int
-
-    mutating func updateValue() {
-        if !hasValue {
-            _ = source
-            value = 0
-        }
-    }
-}
-
 /// Reads `input` only in its first run and while `trigger` is as in the run before, and keeps what it got.
 private struct GatedRule: StatefulRule {
     typealias Value = Int
@@ -405,80 +392,6 @@ struct ReadRecorderTests {
         withExtendedLifetime(graph) {}
     }
 
-    /// The reader takes the old value through the context of another rule, or of the input, so only its own record says it did.
-    @Test(arguments: [false, true])
-    func aValueTakenThroughAContextWhileItsInputRunsIsNotKept(throughItsOwn: Bool) {
-        let graph = Graph()
-        Subgraph(graph: graph).apply {
-            let log = Log()
-            let readers = Readers()
-            let source = Attribute(value: 1)
-            let other = Attribute(value: 1)
-            let input = Attribute(CycleRule(source: source, readers: readers))
-            let lender = Attribute(BodyRule { other.value })
-            let owner = throughItsOwn ? input.identifier : lender.identifier
-            let reader = Attribute(BodyRule {
-                log.owner += 1
-                if log.owner == 1 { _ = throughItsOwn ? input.value.second : lender.value }
-                return AnyRuleContext(attribute: owner)[input].second * 10
-            })
-            #expect(reader.value == 10)
-
-            // The input reads the reader and then the lender, whose store comes after the loan.
-            readers.attributes = throughItsOwn ? [reader] : [reader, lender]
-            other.value = 2
-            source.value = 2
-            #expect(input.value.second == 2)
-            #expect(reader.value == 20)
-        }
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func aReadThroughAStaleRuleIsNotSparedByLaterStores() {
-        let graph = Graph()
-        Subgraph(graph: graph).apply {
-            let log = Log()
-            let source = Attribute(value: 1)
-            let other = Attribute(value: 1)
-            let input = Attribute(BodyRule { source.value })
-            // A new value on every run; the explicit input is a signal.
-            let signal = Attribute(BodyRule {
-                log.size += 1
-                return log.size
-            })
-            signal.addInput(input, token: 0)
-            let lender = Attribute(BodyRule { other.value })
-            let reader = Attribute(BodyRule {
-                log.owner += 1
-                if log.owner == 1 { _ = lender.value }
-                let read = AnyRuleContext(attribute: lender.identifier)[signal]
-                _ = input.value
-                return read * 10
-            })
-            for _ in 0 ..< 4 {
-                _ = lender.value
-                _ = signal.value
-                _ = reader.value
-            }
-            // An evaluation after those, so that the changes below are later than them.
-            _ = Attribute(BodyRule { 0 }).value
-
-            other.value = 2
-            source.value = 2
-            _ = signal.value
-            _ = reader.value
-            for _ in 0 ..< 3 {
-                _ = lender.value
-                _ = signal.value
-                _ = reader.value
-            }
-            let latest = signal.value
-            #expect(reader.value == latest * 10)
-        }
-        withExtendedLifetime(graph) {}
-    }
-
     @Test
     func aReadSkippedOnceAndTakenUpAgainIsNotSpared() {
         let graph = Graph()
@@ -554,6 +467,65 @@ struct ReadRecorderTests {
         withExtendedLifetime(graph) {}
     }
 
+    /// As measured on macOS 26.7.3: a value read through another rule's context is an input of that rule only.
+    @Test
+    func aLentValueIsAnInputOfTheLenderOnly() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let log = Log()
+            let source = Attribute(value: 100)
+            let lender = Attribute(BodyRule {
+                log.owner += 1
+                return 0
+            })
+            let borrower = Attribute(BodyRule {
+                log.child += 1
+                return AnyRuleContext(attribute: lender.identifier)[source]
+            })
+            #expect(lender.value == 0)
+            #expect(borrower.value == 100)
+
+            source.value = 200
+            #expect(lender.value == 0)
+            #expect(borrower.value == 100)
+            #expect([log.owner, log.child] == [2, 1])
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    /// The input reads a rule that was lent the reader: that is no way back to the reader's own value.
+    @Test
+    func aLentValueIsNoReasonToGiveAnInputUp() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let log = Log()
+            let source = Attribute(value: 1)
+            let lender = Attribute(BodyRule { 0 })
+            let input = Attribute(BodyRule { source.value + lender.value })
+            var kept = 0
+            let rule = Attribute(BodyRule {
+                log.owner += 1
+                if log.owner == 1 {
+                    kept = input.value
+                } else {
+                    _ = Graph.anyInputsChanged(excluding: [])
+                }
+                return kept
+            })
+            #expect(rule.value == 1)
+            let other = Attribute(BodyRule { AnyRuleContext(attribute: lender.identifier)[rule] })
+            #expect(other.value == 1)
+
+            for value in 2 ... 3 {
+                source.value = value
+                #expect(input.value == value)
+                #expect(rule.value == 1)
+                #expect(log.owner == value)
+            }
+        }
+        withExtendedLifetime(graph) {}
+    }
+
     @Test(arguments: [false, true])
     func anAssignedOrExplicitInputMarksARuleThatDidNotReadIt(explicit: Bool) {
         let graph = Graph()
@@ -572,61 +544,6 @@ struct ReadRecorderTests {
             // An explicit input is a signal, stored by the rule itself; an assignment comes from elsewhere.
             if explicit { _ = input.value } else { input.value = 100 }
             #expect(rule.value == 3)
-        }
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func aChangeThatMissedARunningRuleStillReachesIt() {
-        let graph = Graph()
-        Subgraph(graph: graph).apply {
-            let source = Attribute(value: 1)
-            let input = Attribute(BodyRule { source.value })
-            let owner = Attribute(OnceRule(source: input))
-            let reader = Attribute(BodyRule {
-                _ = owner.value
-                let read = AnyRuleContext(attribute: owner.identifier)[input]
-                if read == 1 {
-                    source.value = 2
-                }
-                return read
-            })
-            #expect(reader.value == 1)
-
-            // The owner runs again and stores nothing, so the input's store is what reaches the reader.
-            _ = owner.value
-            #expect(input.value == 2)
-            #expect(reader.value == 2)
-        }
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func aStoreThatMissesARunningRuleBehindAnotherStillReachesIt() {
-        let graph = Graph()
-        Subgraph(graph: graph).apply {
-            let readers = Readers()
-            let source = Attribute(value: 1)
-            let other = Attribute(value: 1)
-            let input = Attribute(CycleRule(source: source, readers: readers))
-            let signal = Attribute(BodyRule { other.value })
-            let owner = Attribute(BodyRule { 0 })
-            owner.addInput(signal, token: 0)
-            let reader = Attribute(BodyRule {
-                _ = owner.value
-                let read = AnyRuleContext(attribute: owner.identifier)[input].second
-                _ = signal.value
-                _ = owner.value
-                return read
-            })
-            #expect(reader.value == 1)
-
-            // While the input runs again, the reader is handed its old value and then misses the signal's store.
-            readers.attributes = [reader]
-            other.value = 2
-            source.value = 2
-            #expect(input.value.second == 2)
-            #expect(reader.value == 2)
         }
         withExtendedLifetime(graph) {}
     }
@@ -771,32 +688,6 @@ struct ReadRecorderTests {
             #expect(owner.value == 2)
             #expect(reader.value == 2)
             #expect(log.child == 1)
-        }
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func anInputAssignedAfterAReadThroughAStaleRuleIsNotMissed() {
-        let graph = Graph()
-        Subgraph(graph: graph).apply {
-            let log = Log()
-            let input = Attribute(value: 1)
-            let trigger = Attribute(value: 1)
-            let lender = Attribute(BodyRule { trigger.value })
-            let rule = Attribute(BodyRule {
-                log.owner += 1
-                if log.owner == 1 { _ = lender.value }
-                let read = AnyRuleContext(attribute: lender.identifier)[input]
-                if log.owner == 2 { input.value = 2 }
-                return read
-            })
-            #expect(rule.value == 1)
-
-            // Both rules are stale; the second evaluation reads through the lender without evaluating it.
-            trigger.value = 2
-            #expect(rule.value == 1)
-            #expect(lender.value == 2)
-            #expect(rule.value == 2)
         }
         withExtendedLifetime(graph) {}
     }
