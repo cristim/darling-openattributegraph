@@ -38,6 +38,11 @@ private struct SkippingRule: StatefulRule {
     }
 }
 
+private struct Pair {
+    var first: Int
+    var second: Int
+}
+
 @MainActor
 @Suite(.enabled(if: attributeGraphVendor == .oag))
 struct IndirectAttributeTests {
@@ -146,6 +151,20 @@ struct IndirectAttributeTests {
             indirect.source = second
             indirect.source = second
             #expect(log.invalidated == [indirect.identifier])
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    // Reading through the attribute itself would never end.
+    @Test
+    func aSourceThatReadsThroughTheAttributeItselfIsRefused() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let source = Attribute(value: Pair(first: 1, second: 2))
+            let indirect = IndirectAttribute(source: source)
+            indirect.identifier.source = indirect.projectedValue[offset: { .of(&$0.first) }].identifier
+            #expect(indirect.identifier.source == source.identifier)
+            #expect(indirect.value.first == 1)
         }
         withExtendedLifetime(graph) {}
     }
