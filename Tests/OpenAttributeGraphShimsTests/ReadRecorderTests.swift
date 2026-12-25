@@ -403,6 +403,51 @@ struct ReadRecorderTests {
         withExtendedLifetime(graph) {}
     }
 
+    @Test
+    func aReadThroughAStaleRuleIsNotSparedByLaterStores() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let log = Log()
+            let source = Attribute(value: 1)
+            let other = Attribute(value: 1)
+            let input = Attribute(BodyRule { source.value })
+            // A new value on every run; the explicit input is a signal.
+            let signal = Attribute(BodyRule {
+                log.size += 1
+                return log.size
+            })
+            signal.addInput(input, token: 0)
+            let lender = Attribute(BodyRule { other.value })
+            let reader = Attribute(BodyRule {
+                log.owner += 1
+                if log.owner == 1 { _ = lender.value }
+                let read = AnyRuleContext(attribute: lender.identifier)[signal]
+                _ = input.value
+                return read * 10
+            })
+            for _ in 0 ..< 4 {
+                _ = lender.value
+                _ = signal.value
+                _ = reader.value
+            }
+            // An evaluation after those, so that the changes below are later than them.
+            _ = Attribute(BodyRule { 0 }).value
+
+            other.value = 2
+            source.value = 2
+            _ = signal.value
+            _ = reader.value
+            for _ in 0 ..< 3 {
+                _ = lender.value
+                _ = signal.value
+                _ = reader.value
+            }
+            let latest = signal.value
+            #expect(reader.value == latest * 10)
+        }
+        withExtendedLifetime(graph) {}
+    }
+
     @Test(arguments: [false, true])
     func anAssignedOrExplicitInputMarksARuleThatDidNotReadIt(explicit: Bool) {
         let graph = Graph()

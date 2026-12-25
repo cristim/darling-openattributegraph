@@ -1651,6 +1651,12 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
     if (entry != nullptr && entry->updating && recorder != runningRule && findAttribute(recorder) != nullptr) {
         missedMarkAt = updateCount;
     }
+    // A stale rule that is not running may be the one whose record a running rule reads through: that rule may be missed
+    // by a later store that no other sign of a miss reaches.
+    if (auto *owner = findAttribute(recorder);
+        entry != nullptr && owner != nullptr && owner != entry && !owner->updating && owner->needsEvaluation) {
+        missedMarkAt = updateCount;
+    }
     if (entry != nullptr && value == nullptr && recorder != attribute) {
         // Having no value is news to a recorded recorder too.
         if (auto *owner = findAttribute(recorder); owner != nullptr) {
