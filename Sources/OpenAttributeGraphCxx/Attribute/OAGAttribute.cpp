@@ -249,21 +249,6 @@ void registerAttribute(StoredAttribute *entry) {
     attributes = entry;
 }
 
-// Called with attributeLock held. The attribute that an offset or indirect one stands for, or the attribute itself.
-StoredAttribute *resolve_locked(OAGAttribute id) {
-    auto *entry = findAttribute(id);
-    while (entry != nullptr && entry->parent != OAGAttributeNil) entry = findAttribute(entry->parent);
-    return entry;
-}
-
-// Called with attributeLock held. True if reading `id` goes through `via`.
-bool reads_through_locked(OAGAttribute id, OAGAttribute via) {
-    for (auto *entry = findAttribute(id); entry != nullptr; entry = findAttribute(entry->parent)) {
-        if (entry->id == via) return true;
-    }
-    return false;
-}
-
 // Called with attributeLock held, for every new value and every signal.
 void count_change_locked(StoredAttribute *entry) {
     ++entry->generation;
@@ -352,14 +337,44 @@ const LeftValue *find_left_link(OAGAttribute attribute) {
     return left != leftValues.end() && left->second.parent != OAGAttributeNil ? &left->second : nullptr;
 }
 
+// Called with attributeLock held. What `id` reads through, destroyed attributes included, and the offset in it. The
+// parent is nil at the end of the chain.
+std::pair<OAGAttribute, uint64_t> parent_of_locked(OAGAttribute id) {
+    if (const auto *entry = findAttribute(id)) return {entry->parent, entry->offset};
+    if (const auto *left = find_left_link(id)) return {left->parent, left->offset};
+    return {OAGAttributeNil, 0};
+}
+
+// Called with attributeLock held. The end of the chain that `id` reads through, and the offset in it.
+std::pair<OAGAttribute, uint64_t> find_source_locked(OAGAttribute id) {
+    uint64_t offset = 0;
+    for (auto step = parent_of_locked(id); step.first != OAGAttributeNil; step = parent_of_locked(id)) {
+        id = step.first;
+        offset += step.second;
+    }
+    return {id, offset};
+}
+
+// Called with attributeLock held. The attribute that an offset or indirect one stands for, or the attribute itself;
+// null if that is destroyed.
+StoredAttribute *resolve_locked(OAGAttribute id) {
+    return findAttribute(find_source_locked(id).first);
+}
+
+// Called with attributeLock held. True if reading `id` goes through `via`.
+bool reads_through_locked(OAGAttribute id, OAGAttribute via) {
+    for (; id != via; id = parent_of_locked(id).first) {
+        if (id == OAGAttributeNil) return false;
+    }
+    return true;
+}
+
 // Called with attributeLock held. The graph of the attribute whose value `id` reads, destroyed ones included. Nothing if
 // there is none, or its graph is destroyed.
 std::optional<OAGGraphRef> source_graph_locked(OAGAttribute id) {
-    while (const auto *entry = findAttribute(id)) {
-        if (entry->parent == OAGAttributeNil) {
-            return entry->graphDestroyed ? std::nullopt : std::optional(entry->graph);
-        }
-        id = entry->parent;
+    id = find_source_locked(id).first;
+    if (const auto *entry = findAttribute(id)) {
+        return entry->graphDestroyed ? std::nullopt : std::optional(entry->graph);
     }
     const auto left = leftValues.find(id);
     return left != leftValues.end() ? std::optional(left->second.graph) : std::nullopt;
@@ -1055,21 +1070,15 @@ namespace {
 // the dependencies on the way there. With `reading` it is an input of that evaluation, else one whatever the rule reads.
 void add_input_locked(OAGAttribute attribute, StoredAttribute *owner, OAGAttribute readAs,
                       const StoredAttribute *reading) {
-    auto *entry = findAttribute(attribute);
-    for (;;) {
-        if (entry != nullptr) {
-            if (entry->storage == nullptr && entry->dependency != OAGAttributeNil) {
-                add_input_locked(entry->dependency, owner, readAs, reading);
-            }
-            if (entry->parent == OAGAttributeNil) break;
-            attribute = entry->parent;
-        } else if (const auto *link = find_left_link(attribute)) {
-            attribute = link->parent;
-        } else {
-            return;
-        }
+    StoredAttribute *entry;
+    for (;; attribute = parent_of_locked(attribute).first) {
         entry = findAttribute(attribute);
+        if (entry != nullptr && entry->storage == nullptr && entry->dependency != OAGAttributeNil) {
+            add_input_locked(entry->dependency, owner, readAs, reading);
+        }
+        if (parent_of_locked(attribute).first == OAGAttributeNil) break;
     }
+    if (entry == nullptr) return;
     auto *observer = findOrAddObserver(entry, owner, readAs);
     if (reading == nullptr) {
         observer->explicitInput = true;

@@ -885,6 +885,37 @@ struct SubgraphDestructionTests {
         #expect(held == nil)
     }
 
+    @Test
+    func anIndirectAttributeRefusesASourceThatReadsItThroughADestroyedOffset() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let source = live.apply { Attribute(value: 1) }
+        let indirect = live.apply { IndirectAttribute(source: source) }
+        let gone = doomed.apply { indirect.attribute.unsafeOffset(at: 0, as: Int.self) }
+        doomed.invalidate()
+        indirect.source = gone
+        #expect(indirect.source.identifier == source.identifier)
+        source.value = 2
+        #expect(indirect.value == 2)
+    }
+
+    @Test
+    func retargetingAnIndirectAttributeThatReadsThroughADestroyedOffsetReachesItsReaders() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let source = live.apply { Attribute(value: 1) }
+        let other = live.apply { Attribute(value: 5) }
+        let gone = doomed.apply { source.unsafeOffset(at: 0, as: Int.self) }
+        let indirect = live.apply { IndirectAttribute(source: gone) }
+        let reader = live.apply { Attribute(Reading { indirect.value }) }
+        doomed.invalidate()
+        #expect(reader.value == 1)
+        indirect.source = other
+        #expect(reader.value == 5)
+    }
+
     #if OPENATTRIBUTEGRAPH_TEST_HOOKS
     @Test
     func aDestroyedReaderStopsObservingItsInput() {
