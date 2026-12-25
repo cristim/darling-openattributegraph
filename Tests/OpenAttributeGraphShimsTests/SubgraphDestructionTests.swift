@@ -950,6 +950,60 @@ struct SubgraphDestructionTests {
         #expect(runs == before + 1)
     }
 
+    @Test
+    func aPartThroughADestroyedOffsetCanBeSetAndKnowsItsGraph() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let gone = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        let part = live.apply { gone.unsafeOffset(at: 0, as: Int.self) }
+        doomed.invalidate()
+        #expect(part.hasValue)
+        #expect(part.valueState.contains(.valueExists))
+        #expect(part.graph == graph)
+        #expect(part.setValue(9))
+        #expect(whole.value.first == 9)
+        #expect(part.value == 9)
+    }
+
+    @Test
+    func invalidatingThroughADestroyedOffsetRunsTheSourceAgain() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        var runs = 0
+        let source = live.apply {
+            Attribute(Reading {
+                runs += 1
+                return runs
+            })
+        }
+        let gone = doomed.apply { source.unsafeOffset(at: 0, as: Int.self) }
+        let part = live.apply { gone.unsafeOffset(at: 0, as: Int.self) }
+        #expect(part.value == 1)
+        doomed.invalidate()
+        part.invalidateValue()
+        #expect(part.value == 2)
+    }
+
+    @Test
+    func aPartOfAKeptValueHasAValueAndCannotBeSet() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let kept = doomed.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let gone = doomed.apply { kept.unsafeOffset(at: 0, as: Int.self) }
+        let part = live.apply { gone.unsafeOffset(at: 0, as: Int.self) }
+        doomed.invalidate()
+        #expect(part.hasValue)
+        #expect(part.valueState.contains(.valueExists))
+        #expect(part.graph == graph)
+        #expect(!part.setValue(9))
+        #expect(part.value == 1)
+        #expect(!kept.hasValue)
+    }
+
     #if OPENATTRIBUTEGRAPH_TEST_HOOKS
     @Test
     func aDestroyedReaderStopsObservingItsInput() {

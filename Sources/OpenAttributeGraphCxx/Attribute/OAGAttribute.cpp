@@ -314,23 +314,6 @@ TakenValue take_value_locked(StoredAttribute *entry) {
     return take_value(entry->type, entry->storage);
 }
 
-// Where the value of an attribute is stored: offset and indirect attributes use the storage of their source.
-struct ValuePlace {
-    StoredAttribute *owner;
-    void *address;
-};
-
-// Called with attributeLock held.
-ValuePlace find_value_place(OAGAttribute attribute) {
-    uint64_t offset = 0;
-    auto *owner = findAttribute(attribute);
-    while (owner != nullptr && owner->parent != OAGAttributeNil) {
-        offset += owner->offset;
-        owner = findAttribute(owner->parent);
-    }
-    return {owner, owner != nullptr ? static_cast<char *>(owner->storage) + offset : nullptr};
-}
-
 // Called with attributeLock held. What is left of a destroyed offset or indirect attribute, or null.
 const LeftValue *find_left_link(OAGAttribute attribute) {
     const auto left = leftValues.find(attribute);
@@ -359,6 +342,19 @@ std::pair<OAGAttribute, uint64_t> find_source_locked(OAGAttribute id) {
 // null if that is destroyed.
 StoredAttribute *resolve_locked(OAGAttribute id) {
     return findAttribute(find_source_locked(id).first);
+}
+
+// Where the value of an attribute is stored: offset and indirect attributes use the storage of their source.
+struct ValuePlace {
+    StoredAttribute *owner;
+    void *address;
+};
+
+// Called with attributeLock held.
+ValuePlace find_value_place(OAGAttribute attribute) {
+    const auto [source, offset] = find_source_locked(attribute);
+    auto *owner = findAttribute(source);
+    return {owner, owner != nullptr ? static_cast<char *>(owner->storage) + offset : nullptr};
 }
 
 // Called with attributeLock held. True if reading `id` goes through `via`.
@@ -1582,13 +1578,18 @@ bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type)
     value = address_of_value(value, reinterpret_cast<const OAG::swift::metadata *>(type));
     if (value == nullptr) return false;
     pthread_mutex_lock(&attributeLock);
-    auto *entry = findAttribute(attribute);
-    const bool isPart = entry != nullptr && entry->parent != OAGAttributeNil;
+    const bool isPart = parent_of_locked(attribute).first != OAGAttributeNil;
     if (isPart) {
         // Evaluates the source, which has to have a value for a part of it to be set. Setting is not reading: a rule
-        // that sets a part does not depend on it.
+        // that sets a part does not depend on it. The read is strong, to go through destroyed offsets, so only for a
+        // source that is there to be read.
+        const auto *source = find_value_place(attribute).owner;
+        if (source == nullptr || (source->selfDestroyed && !source->hasValue)) {
+            unlock_attributes();
+            return false;
+        }
         unlock_attributes();
-        if (get_value(attribute, attribute, OAGAttributeNil, 0, type, true).value == nullptr) return false;
+        if (get_value(attribute, attribute, OAGAttributeNil, 0, type, false).value == nullptr) return false;
         pthread_mutex_lock(&attributeLock);
     }
     ValuePlace place = find_value_place(attribute);
@@ -1688,17 +1689,20 @@ void OAGGraphSetOutputValue(const void *value, const OAGTypeID type) {
 
 // The other states (pending, main references) describe parts of an update that this graph does not have.
 static OAGValueState value_state_locked(OAGAttribute attribute) {
-    auto *entry = findAttribute(attribute);
+    StoredAttribute *entry = nullptr;
     OAGValueState state = OAGValueStateNone;
     // Like a read: an offset or indirect attribute has the value of its source, after its dependency has run.
-    while (entry != nullptr) {
-        if (entry->storage == nullptr && entry->dependency != OAGAttributeNil) {
+    OAGAttribute source = attribute;
+    for (;; source = parent_of_locked(source).first) {
+        entry = findAttribute(source);
+        if (entry != nullptr && entry->storage == nullptr && entry->dependency != OAGAttributeNil) {
             const OAGValueState dependency = value_state_locked(entry->dependency);
             if (dependency & OAGValueStateDirty) state |= dependency & (OAGValueStateDirty | OAGValueStateMainThread);
         }
-        if (entry->parent == OAGAttributeNil) break;
-        entry = findAttribute(entry->parent);
+        if (parent_of_locked(source).first == OAGAttributeNil) break;
     }
+    // A value kept at the end of a chain, not one asked for by its own id.
+    if (entry == nullptr && source != attribute && leftValues.count(source) != 0) state |= OAGValueStateValueExists;
     if (entry != nullptr) {
         if (is_stale_locked(entry)) state |= OAGValueStateDirty;
         if (entry->updating) state |= OAGValueStateUpdating;
@@ -1720,13 +1724,10 @@ OAGValueState OAGGraphGetValueState(OAGAttribute attribute) {
 
 bool OAGGraphHasValue(OAGAttribute attribute) {
     pthread_mutex_lock(&attributeLock);
-    auto *entry = findAttribute(attribute);
-    const OAGAttribute parent = entry != nullptr ? entry->parent : OAGAttributeNil;
-    if (parent != OAGAttributeNil) {
-        unlock_attributes();
-        return OAGGraphHasValue(parent);
-    }
-    const bool hasValue = entry != nullptr && entry->hasValue;
+    const OAGAttribute source = find_source_locked(attribute).first;
+    const auto *entry = findAttribute(source);
+    // A kept value counts for what reads through to it; a destroyed attribute itself has none.
+    const bool hasValue = entry != nullptr ? entry->hasValue : source != attribute && leftValues.count(source) != 0;
     unlock_attributes();
     return hasValue;
 }
@@ -1795,11 +1796,16 @@ void OAGGraphVerifyType(OAGAttribute attribute, OAGTypeID type) {
 
 OAGGraphRef OAGGraphGetAttributeGraph(OAGAttribute attribute) {
     pthread_mutex_lock(&attributeLock);
-    auto *entry = findAttribute(attribute);
-    const OAGGraphRef graph = entry != nullptr ? entry->graph : nullptr;
-    const OAGAttribute parent = entry != nullptr ? entry->parent : OAGAttributeNil;
+    // Offset and indirect attributes have none of their own.
+    const OAGAttribute source = find_source_locked(attribute).first;
+    OAGGraphRef graph = nullptr;
+    if (const auto *entry = findAttribute(source)) {
+        graph = entry->graph;
+    } else if (const auto left = leftValues.find(source); left != leftValues.end()) {
+        graph = left->second.graph;
+    }
     unlock_attributes();
-    return graph != nullptr || parent == OAGAttributeNil ? graph : OAGGraphGetAttributeGraph(parent);
+    return graph;
 }
 
 OAGSubgraphRef OAGGraphGetAttributeSubgraph(OAGAttribute attribute) {
