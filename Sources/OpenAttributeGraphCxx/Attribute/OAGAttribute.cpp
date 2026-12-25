@@ -156,6 +156,8 @@ struct StoredAttribute {
     // The subgraph of the attribute was invalidated: the attribute no longer takes part in subgraph updates and is
     // destroyed as soon as nothing is in use.
     bool subgraphInvalid = false;
+    // `graph` was invalidated or released: the value is not kept when the attribute is destroyed.
+    bool graphDestroyed = false;
     // Holds a value set from outside. Its body, if it does anything, runs only without a value or after an invalidation.
     bool external = false;
     // Number of the latest evaluation of the rule, the running one while it is updating.
@@ -202,13 +204,6 @@ bool handingOver = false;
 uint64_t updateCount = 0;
 // updateCount when a change last could not mark a rule because that was running.
 uint64_t missedMarkAt = 0;
-
-// The outside values of destroyed attributes, which a strong read still gets. Never freed.
-struct LeftValue {
-    const OAG::swift::metadata *type;
-    void *storage;
-};
-std::unordered_map<OAGAttribute, LeftValue> &leftValues = *new std::unordered_map<OAGAttribute, LeftValue>;
 
 // A trace event that arose with attributeLock held: an attribute got dirty, or, with an input, an edge.
 struct PendingEvent {
@@ -288,6 +283,13 @@ struct TakenValue {
         buffer = nullptr;
     }
 };
+
+// The last values of destroyed attributes, which a strong read still gets until the graph is destroyed.
+struct LeftValue {
+    TakenValue value;
+    OAGGraphRef graph;
+};
+std::unordered_map<OAGAttribute, LeftValue> &leftValues = *new std::unordered_map<OAGAttribute, LeftValue>;
 
 TakenValue allocate_value(const OAG::swift::metadata *type) {
     const auto *witnesses = type->getValueWitnesses();
@@ -649,9 +651,9 @@ void destroy_invalidated_locked(OAGAttribute keep) {
                 forget_input_locked(observer);
                 delete observer;
             }
-            // A value set from outside stays readable, as in an attribute that outlives its released subgraph.
-            if (entry->hasValue && (entry->external || entry->ruleIndex == 0)) {
-                leftValues.emplace(entry->id, LeftValue{entry->type, entry->storage});
+            // SwiftUI reads old rules after their subgraph is gone, so the last value stays readable.
+            if (entry->hasValue && !entry->graphDestroyed) {
+                leftValues.emplace(entry->id, LeftValue{{entry->type, entry->storage}, entry->graph});
                 entry->storage = nullptr;
                 entry->hasValue = false;
             }
@@ -778,6 +780,25 @@ void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph) {
         if (entry->subgraph == subgraph) entry->subgraph = entry->ownerSubgraph;
     }
     unlock_attributes();
+}
+
+// Called while the graph is being invalidated or released. Frees the values kept for it.
+void OAGAttributesForgetGraph(OAGGraphRef graph) {
+    std::vector<TakenValue> values;
+    pthread_mutex_lock(&attributeLock);
+    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+        if (entry->graph == graph) entry->graphDestroyed = true;
+    }
+    for (auto left = leftValues.begin(); left != leftValues.end();) {
+        if (left->second.graph != graph) {
+            ++left;
+            continue;
+        }
+        values.push_back(left->second.value);
+        left = leftValues.erase(left);
+    }
+    unlock_attributes();
+    for (auto &value : values) value.destroy();
 }
 
 // False once the attribute, or a source it reads through, is destroyed.
@@ -1294,12 +1315,15 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
     // A rule that was destroyed before it produced a value can never produce one, so it reads like a missing one.
     if (entry == nullptr && !weak) {
         if (const auto left = leftValues.find(attribute); left != leftValues.end()) {
-            const auto [leftType, storage] = left->second;
+            const auto [leftType, storage] = left->second.value;
             const auto *requested = reinterpret_cast<const OAG::swift::metadata *>(type);
-            const bool fits = requested != nullptr && (leftType == requested ||
-                requested->getValueWitnesses()->getStride() <= leftType->getValueWitnesses()->getStride());
-            unlock_attributes();
-            return {fits ? storage : nullptr, static_cast<OAGChangedValueFlags>(0)};
+            // Without a type the read only brings the attribute up to date. A type that does not fit falls through to
+            // the abort below: a null value would crash the caller later.
+            if (requested == nullptr || leftType == requested ||
+                requested->getValueWitnesses()->getStride() <= leftType->getValueWitnesses()->getStride()) {
+                unlock_attributes();
+                return {requested != nullptr ? storage : nullptr, static_cast<OAGChangedValueFlags>(0)};
+            }
         }
     }
     const bool destroyed = entry != nullptr ? entry->selfDestroyed && !entry->hasValue
@@ -1329,7 +1353,10 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
     const uint64_t offset = entry != nullptr ? entry->offset : 0;
     if (parent != OAGAttributeNil) {
         auto *parentEntry = findAttribute(parent);
-        const OAGTypeID parentType = parentEntry != nullptr ? reinterpret_cast<OAGTypeID>(parentEntry->type) : nullptr;
+        OAGTypeID parentType = parentEntry != nullptr ? reinterpret_cast<OAGTypeID>(parentEntry->type) : nullptr;
+        if (const auto left = leftValues.find(parent); left != leftValues.end()) {
+            parentType = reinterpret_cast<OAGTypeID>(left->second.value.type);
+        }
         unlock_attributes();
         const OAGValue base = get_value(parent, readAs, recorder, options, parentType, weak);
         if (inUse) OAGAttributesEndUse(attribute);

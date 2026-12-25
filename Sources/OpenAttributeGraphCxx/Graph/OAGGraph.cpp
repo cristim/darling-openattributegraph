@@ -13,6 +13,8 @@
 
 // Implemented with the subgraphs (OAGSubgraph.cpp).
 void OAGSubgraphsInvalidateContext(OAGGraphContextRef context);
+// Implemented with the attributes (OAGAttribute.cpp).
+void OAGAttributesForgetGraph(OAGGraphRef graph);
 
 OAGGraphRef OAGGraphCreate() {
     return OAGGraphCreateShared(nullptr);
@@ -57,6 +59,11 @@ CFRuntimeClass &graph_type_id() {
         }
         OAG::trace::context_destroyed(storage);
         // A trace callback may have invalidated it.
+        if (storage->context.isInvalid()) {
+            return;
+        }
+        OAGAttributesForgetGraph(storage);
+        // So may the deinitializer of a value.
         if (storage->context.isInvalid()) {
             return;
         }
@@ -139,6 +146,11 @@ void OAGGraphInvalidate(OAGGraphRef graph) {
     }
     OAG::trace::context_destroyed(graph);
     // So may a trace callback.
+    if (graph->context.isInvalid()) {
+        return;
+    }
+    OAGAttributesForgetGraph(graph);
+    // And the deinitializer of a value.
     if (graph->context.isInvalid()) {
         return;
     }
