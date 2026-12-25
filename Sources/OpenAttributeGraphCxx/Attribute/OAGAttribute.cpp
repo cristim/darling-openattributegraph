@@ -665,11 +665,15 @@ void destroy_invalidated_locked(OAGAttribute keep) {
             continue;
         }
         destructionPending = false;
-        // An indirect attribute that outlives its source reads its original one again, as a detached one does.
+        // An indirect attribute that outlives its source reads its original one again, as a detached one does, unless
+        // that one reads through it by now: then it stays on the destroyed source.
         for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
             if (entry->defaultSource == OAGAttributeNil || entry->subgraphInvalid) continue;
             auto *source = findAttribute(entry->parent);
-            if (source != nullptr && source->subgraphInvalid) set_source_locked(entry, entry->defaultSource);
+            if (source != nullptr && source->subgraphInvalid &&
+                !reads_through_locked(entry->defaultSource, entry->id)) {
+                set_source_locked(entry, entry->defaultSource);
+            }
         }
         // A destroyed offset or indirect attribute still reads through to its source. Done while all are findable.
         for (auto *entry = attributes; entry != nullptr; entry = entry->next) {

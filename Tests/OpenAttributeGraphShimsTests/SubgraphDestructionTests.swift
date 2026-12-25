@@ -1023,6 +1023,22 @@ struct SubgraphDestructionTests {
         #expect(target.value == 9)
     }
 
+    @Test
+    func anIndirectAttributeWhoseOriginalSourceReadsItDoesNotFallBack() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let source = live.apply { Attribute(value: 1) }
+        let other = live.apply { IndirectAttribute(source: source) }
+        let indirect = live.apply { IndirectAttribute(source: other.attribute) }
+        indirect.source = doomed.apply { Attribute(value: 41) }
+        other.source = indirect.attribute
+        #expect(other.value == 41)
+        doomed.invalidate()
+        #expect(indirect.value == 41)
+        #expect(other.value == 41)
+    }
+
     #if OPENATTRIBUTEGRAPH_TEST_HOOKS
     @Test
     func aDestroyedReaderStopsObservingItsInput() {
