@@ -175,6 +175,8 @@ struct StoredAttribute {
     OAG::Graph *data = nullptr;
     // While `updating`: it had a value when the evaluation started.
     bool wasStale = false;
+    // The hash of the body, while the attribute is in cachedAttributes.
+    std::optional<long> cacheHash;
 };
 
 pthread_mutex_t attributeLock = PTHREAD_MUTEX_INITIALIZER;
@@ -238,6 +240,26 @@ struct LeftValue {
     uint64_t size = kWhole;
 };
 std::unordered_map<OAGAttribute, LeftValue> &leftValues = *new std::unordered_map<OAGAttribute, LeftValue>;
+
+// What a cached read looks for. Reads of equal bodies share one attribute.
+struct CacheKey {
+    OAGSubgraphRef subgraph;
+    OAGTypeID bodyType;
+    long hash;
+
+    bool operator==(const CacheKey &other) const {
+        return subgraph == other.subgraph && bodyType == other.bodyType && hash == other.hash;
+    }
+};
+struct CacheKeyHash {
+    size_t operator()(const CacheKey &key) const {
+        const size_t types = std::hash<const void *>()(key.subgraph) * 31 + std::hash<const void *>()(key.bodyType);
+        return types * 31 + std::hash<long>()(key.hash);
+    }
+};
+// The cached attributes, until their subgraph is invalidated. Guarded by attributeLock.
+using CacheTable = std::unordered_multimap<CacheKey, OAGAttribute, CacheKeyHash>;
+CacheTable &cachedAttributes = *new CacheTable;
 
 TakenValue allocate_value(const OAG::swift::metadata *type) {
     const auto *witnesses = type->getValueWitnesses();
@@ -992,6 +1014,14 @@ void OAGAttributesInvalidateSubgraphs(const std::vector<OAGSubgraphRef> &subgrap
         if (doomed.count(entry->ownerSubgraph) == 0) continue;
         entry->subgraphInvalid = true;
         destructionPending = true;
+        if (!entry->cacheHash) continue;
+        const CacheKey key{entry->ownerSubgraph, reinterpret_cast<OAGTypeID>(entry->bodyType), *entry->cacheHash};
+        for (auto [it, end] = cachedAttributes.equal_range(key); it != end; ++it) {
+            if (it->second != entry->id) continue;
+            cachedAttributes.erase(it);
+            break;
+        }
+        entry->cacheHash.reset();
     }
     pthread_mutex_unlock(&attributeLock);
 }
@@ -1119,7 +1149,9 @@ void OAGGraphResetIndirectAttribute(OAGAttribute attribute) {
     OAGGraphSetIndirectAttribute(attribute, OAGAttributeNil);
 }
 
-OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * value) {
+namespace {
+// `subgraph` is the current one, or the one that keeps a cached attribute.
+OAGAttribute create_attribute(long index, const void *body, const void *value, OAGSubgraphRef subgraph) {
     const bool isRule = (index & 1) != 0;
     auto *type = reinterpret_cast<const OAG::swift::metadata *>(
         isRule ? OAGSwiftRuleValueMetadata(index) : reinterpret_cast<const void *>(index));
@@ -1151,7 +1183,6 @@ OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * 
         bodyType->vw_initializeWithCopy(reinterpret_cast<swift::OpaqueValue *>(bodyStorage),
                                          reinterpret_cast<swift::OpaqueValue *>(const_cast<void *>(body)));
     }
-    OAGSubgraphRef subgraph = OAGSubgraphGetCurrent();
     if (isRule) OAGSwiftRetainRuleType(index);
     auto *entry = new StoredAttribute{0, type, storage, value != nullptr, isRule ? index : 0,
                                       bodyStorage, bodyType, false, isRule && bodyStorage != nullptr,
@@ -1181,6 +1212,11 @@ OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * 
     pthread_mutex_unlock(&attributeLock);
     return id;
 }
+}
+
+OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * value) {
+    return create_attribute(index, body, value, OAGSubgraphGetCurrent());
+}
 
 namespace {
 // Who a read without another recorder is for: the rule being updated, unless OAGGraphClearUpdate hid it.
@@ -1190,9 +1226,10 @@ OAGAttribute current_reader() {
 
 // Reads `attribute` and records it as the input `readAs` of `recorder`; a nil or destroyed recorder records nothing. A
 // weak read of a destroyed attribute gives no value; a strong one is a programming error, unless it may be refused
-// (`refuse`, for setting a part and prefetching), which then gives no value either.
+// (`refuse`, for setting a part and prefetching), which then gives no value either. With `uncountedRerun` an evaluation
+// of a rule that has a value is not counted in `updates`.
 OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute recorder, OAGValueOptions options,
-                   OAGTypeID type, bool weak, bool refuse = false) {
+                   OAGTypeID type, bool weak, bool refuse = false, bool uncountedRerun = false) {
     // A read of a rule from outside is a transaction, also when the rule is clean.
     std::optional<OAG::Graph::UpdateScope> transaction;
     pthread_mutex_lock(&attributeLock);
@@ -1299,7 +1336,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         {
             const OAG::Graph::UpdateScope scope(entry->data, entry->graph);
             if (entry->data != nullptr) {
-                ++entry->data->updates;
+                if (!(uncountedRerun && wasStale)) ++entry->data->updates;
                 if (entry->graph != nullptr && OAGSwiftMainThreadHandlerGraph() == entry->graph &&
                     (OAGSwiftRuleFlags(entry->ruleIndex) & OAGAttributeTypeFlagsMainThread) != 0) {
                     ++entry->data->mainThreadUpdates;
@@ -1592,14 +1629,118 @@ _Nullable OAGSubgraphRef OAGGraphGetAttributeSubgraph2(OAGAttribute attribute) {
     return subgraph != nullptr || parent == OAGAttributeNil ? subgraph : OAGGraphGetAttributeSubgraph2(parent);
 }
 
-const void * OAGGraphReadCachedAttribute(long hashValue, OAGTypeID bodyType, const void *bodyPointer, OAGTypeID valueType, OAGCachedValueOptions options, OAGAttribute attribute, bool unknown) {
-    // TODO
-    return nullptr;
+namespace {
+// The subgraph that keeps a cached value of `owner` and takes it along, or null if there is none left. Without an owner
+// it is the current one; in a rule that applied no other subgraph it is the rule's, as for what the rule creates.
+OAGSubgraphRef cache_subgraph(OAGAttribute owner) {
+    OAGSubgraphRef subgraph = owner == OAGAttributeNil ? OAGSubgraphGetCurrent() : nullptr;
+    pthread_mutex_lock(&attributeLock);
+    const StoredAttribute *entry = nullptr;
+    if (owner != OAGAttributeNil) {
+        entry = resolve_locked(owner);
+    } else if (static_cast<const void *>(subgraph) == updatingSubgraph) {
+        entry = findAttribute(updatingAttribute);
+        if (entry != nullptr && !entry->updating) entry = nullptr;
+    }
+    // An invalidated attribute has an invalidated subgraph or, once that is released, none.
+    if (entry != nullptr) subgraph = entry->ownerSubgraph;
+    if (subgraph != nullptr && OAGSubgraphIsInvalidated(subgraph)) subgraph = nullptr;
+    pthread_mutex_unlock(&attributeLock);
+    return subgraph;
 }
 
-const void * _Nullable OAGGraphReadCachedAttributeIfExists(long hashValue, OAGTypeID bodyType, const void *bodyPointer, OAGTypeID valueType, OAGCachedValueOptions options, OAGAttribute attribute, bool unknown) {
-    // TODO
-    return nullptr;
+// The cached attribute with a body equal to `body`, or nil, and the key it has or would get; the key has no subgraph if
+// there is none to look in. == is user code and may use the graph: it gets copies of the bodies, without the lock, and
+// after it the subgraph is looked up again.
+std::pair<CacheKey, OAGAttribute> find_cached_attribute(OAGAttribute owner, OAGTypeID bodyType, long hash,
+                                                        const void *body) {
+    for (;;) {
+        const CacheKey key{cache_subgraph(owner), bodyType, hash};
+        if (key.subgraph == nullptr) return {key, OAGAttributeNil};
+        std::vector<std::pair<OAGAttribute, TakenValue>> candidates;
+        pthread_mutex_lock(&attributeLock);
+        for (auto [it, end] = cachedAttributes.equal_range(key); it != end; ++it) {
+            const auto *entry = findAttribute(it->second);
+            candidates.emplace_back(entry->id, copy_value(entry->bodyType, entry->body));
+        }
+        pthread_mutex_unlock(&attributeLock);
+        OAGAttribute found = OAGAttributeNil;
+        for (auto &[id, other] : candidates) {
+            if (found == OAGAttributeNil && is_equal_value(other.buffer, body, bodyType)) found = id;
+            other.destroy();
+        }
+        if (cache_subgraph(owner) == key.subgraph) return {key, found};
+    }
+}
+
+// The reader depends on the value. An owner that is another rule does in its place, as for a read through its context.
+OAGValue read_cached_attribute(OAGAttribute cached, OAGAttribute owner, OAGTypeID valueType,
+                               OAGCachedValueOptions options) {
+    pthread_mutex_lock(&attributeLock);
+    const auto *entry = resolve_locked(owner);
+    const bool lends = entry != nullptr && entry->ruleIndex != 0 && !entry->external && entry->id != updatingAttribute;
+    const OAGAttribute recorder = lends ? entry->id : current_reader();
+    pthread_mutex_unlock(&attributeLock);
+    // GUESS: what option 1 is for. Measured: inside a running rule, evaluations after the first are not counted.
+    const bool uncounted = (options & OAGCachedValueOptions_1) != 0 && updatingAttribute != OAGAttributeNil &&
+        !updatingCallbackOnly;
+    return get_value(cached, cached, recorder, 0, valueType, false, false, uncounted);
+}
+}
+
+const void * OAGGraphReadCachedAttribute(long hashValue, OAGTypeID bodyType, const void *bodyPointer, OAGTypeID valueType,
+    OAGCachedValueOptions options, OAGAttribute attribute, OAGChangedValueFlags *changedValueFlags,
+    long (*makeIndex)(const void *context OAG_SWIFT_CONTEXT, OAGGraphContextRef _Nullable graphContext) OAG_SWIFT_CC(swift),
+    const void *context) {
+    const void *body = address_of_value(bodyPointer, reinterpret_cast<const OAG::swift::metadata *>(bodyType));
+    long index = 0;
+    OAGAttribute cached = OAGAttributeNil;
+    while (cached == OAGAttributeNil) {
+        const auto [key, found] = find_cached_attribute(attribute, bodyType, hashValue, body);
+        // As on Apple platforms. Any other subgraph would share the value with the wrong readers, or keep it for ever.
+        if (key.subgraph == nullptr) {
+            OAG::precondition_failure("no subgraph for a cached value: the owner's is invalidated, or none is current");
+        }
+        cached = found;
+        if (cached != OAGAttributeNil) break;
+        OAG::Graph *data;
+        const OAGGraphRef graph = OAGSubgraphFindGraph(key.subgraph, &data);
+        if (index == 0) {
+            // User code, which may ask for this value too: search again.
+            index = makeIndex(context, graph != nullptr ? OAGGraphGetGraphContext(graph) : nullptr);
+            continue;
+        }
+        // The subgraph chosen here owns it, not the rule that happens to read first.
+        const void *previousSubgraph = std::exchange(updatingSubgraph, nullptr);
+        cached = create_attribute(index, body, nullptr, key.subgraph);
+        updatingSubgraph = previousSubgraph;
+        pthread_mutex_lock(&attributeLock);
+        if (auto *entry = findAttribute(cached); entry != nullptr) {
+            entry->cacheHash = hashValue;
+            cachedAttributes.emplace(key, cached);
+        }
+        pthread_mutex_unlock(&attributeLock);
+    }
+    if (index != 0) OAGSwiftReleaseRuleType(index);
+    const OAGValue result = read_cached_attribute(cached, attribute, valueType, options);
+    // Only a rule that reads itself before its first value gets none.
+    if (result.value == nullptr) {
+        OAG::precondition_failure("cached attribute %u has no value", static_cast<uint32_t>(cached));
+    }
+    *changedValueFlags = result.flags;
+    return result.value;
+}
+
+const void * _Nullable OAGGraphReadCachedAttributeIfExists(long hashValue, OAGTypeID bodyType, const void *bodyPointer,
+    OAGTypeID valueType, OAGCachedValueOptions options, OAGAttribute attribute, OAGChangedValueFlags *changedValueFlags) {
+    const void *body = address_of_value(bodyPointer, reinterpret_cast<const OAG::swift::metadata *>(bodyType));
+    const OAGAttribute cached = find_cached_attribute(attribute, bodyType, hashValue, body).second;
+    // Also nil where Apple platforms abort: without a subgraph, or before it has its first cached value.
+    const OAGValue result = cached != OAGAttributeNil
+        ? read_cached_attribute(cached, attribute, valueType, options)
+        : OAGValue { nullptr, static_cast<OAGChangedValueFlags>(0) };
+    *changedValueFlags = result.flags;
+    return result.value;
 }
 
 void OAGGraphWithUpdate(
