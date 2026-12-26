@@ -21,6 +21,16 @@ extension Graph {
         flags: _AttributeType.Flags,
         update: AttributeUpdateBlock
     ) -> Int {
+        retainedTypeIndex(body: body, valueType: valueType, flags: flags, update: update)
+    }
+
+    // No rule type depends on a graph, and a subgraph whose graph was released has no context to pass.
+    static func retainedTypeIndex(
+        body: _AttributeBody.Type,
+        valueType: Metadata,
+        flags: _AttributeType.Flags,
+        update: AttributeUpdateBlock
+    ) -> Int {
         let box = GraphRuleType(
             body: body,
             valueType: valueType.rawValue,
