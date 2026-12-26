@@ -40,6 +40,8 @@ thread_local OAGAttribute updatingAttribute = OAGAttributeNil;
 thread_local bool updatingAttributeWasStale = false;
 // The current subgraph when that evaluation started, only ever compared; null inside Subgraph.apply.
 thread_local const void *updatingSubgraph = nullptr;
+// `updatingAttribute` is only that of an OAGGraphWithUpdate callback: no rule is running.
+thread_local bool updatingCallbackOnly = false;
 }
 
 OAGAttribute OAGGraphGetCurrentAttribute(void) {
@@ -171,6 +173,8 @@ struct StoredAttribute {
     uint64_t size = 0;
     // The graph that counts this attribute, null for offset and indirect ones. It outlives `graph`.
     OAG::Graph *data = nullptr;
+    // While `updating`: it had a value when the evaluation started.
+    bool wasStale = false;
 };
 
 pthread_mutex_t attributeLock = PTHREAD_MUTEX_INITIALIZER;
@@ -596,7 +600,8 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
 // Called without attributeLock. Tells the host about an attribute invalidated outside an update. The graph is looked
 // up only now: a deinitializer may have released it, which clears the pointer.
 void notify_invalidation(OAGAttribute attribute) {
-    if (updatingAttribute != OAGAttributeNil) return;
+    // GUESS: a callback outside any rule changes nothing here. No trigger of the host was found on macOS.
+    if (updatingAttribute != OAGAttributeNil && !updatingCallbackOnly) return;
     pthread_mutex_lock(&attributeLock);
     const auto *entry = resolve_locked(attribute);
     const OAGGraphRef graph = entry != nullptr ? entry->graph : nullptr;
@@ -779,6 +784,8 @@ void destroy_invalidated(const void *keep) {
 // rule, whoever caused the evaluation.
 void adopt_locked(StoredAttribute *entry, OAGSubgraphRef current) {
     auto *rule = static_cast<const void *>(current) == updatingSubgraph ? findAttribute(updatingAttribute) : nullptr;
+    // A callback of OAGGraphWithUpdate for a rule that is not running: it caches nothing.
+    if (rule != nullptr && !rule->updating) rule = nullptr;
     entry->ownerSubgraph = rule != nullptr ? rule->ownerSubgraph : current;
     // An owner that was already invalidated never marks it. The rule's flag also covers a deallocated subgraph.
     if ((rule != nullptr && rule->subgraphInvalid) ||
@@ -1246,6 +1253,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
     bool needsUpdate = entry != nullptr && is_stale_locked(entry);
     while (needsUpdate) {
         const bool wasStale = entry->hasValue;
+        entry->wasStale = wasStale;
         entry->updating = true;
         entry->previousUpdate = entry->update;
         entry->update = ++updateCount;
@@ -1258,6 +1266,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         updatingAttributeWasStale = wasStale;
         const void *previousSubgraph = updatingSubgraph;
         updatingSubgraph = OAGSubgraphGetCurrent();
+        const bool previousCallbackOnly = std::exchange(updatingCallbackOnly, false);
         {
             const OAG::Graph::UpdateScope scope(entry->data, entry->graph);
             if (entry->data != nullptr) {
@@ -1272,6 +1281,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         updatingAttribute = previous;
         updatingAttributeWasStale = previousWasStale;
         updatingSubgraph = previousSubgraph;
+        updatingCallbackOnly = previousCallbackOnly;
         pthread_mutex_lock(&attributeLock);
         entry->updating = false;
         entry->evaluated = true;
@@ -1299,7 +1309,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
             for (auto *observer = entry->observers; observer != nullptr; observer = observer->next) {
                 if (observer->owner != recorder || !(observer->key == read_key(readAs))) continue;
                 observer->handed = owner->update;
-                if (owner->updating || recorder == updatingAttribute) observer->readItself = owner->update;
+                if (owner->updating) observer->readItself = owner->update;
             }
         }
     } else if (value != nullptr && recorder != attribute) {
@@ -1308,7 +1318,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
             observer->handed = owner->update;
             // A recorder that is not running has not seen the value: its next evaluation must still find it changed.
             // One running on another thread counts as running here.
-            if (owner->updating || recorder == updatingAttribute) {
+            if (owner->updating) {
                 observer->readItself = owner->update;
                 observer->known.observe(entry->generation, owner->update);
                 if (observer->read.observe(entry->generation, owner->update)) flags = OAGChangedValueFlagsChanged;
@@ -1351,8 +1361,9 @@ bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type)
         pthread_mutex_unlock(&attributeLock);
         return false;
     }
-    // Not an assignment from elsewhere, which marks every observer.
-    const bool stored = updatingAttribute == attribute;
+    // Not an assignment from elsewhere, which marks every observer, as is one from a callback of OAGGraphWithUpdate
+    // for a rule that is not running.
+    const bool stored = owner->updating && updatingAttribute == attribute;
     if (owner->hasValue && value == place.address) {
         count_change_locked(owner);
         invalidateObservers(owner, stored);
@@ -1551,8 +1562,29 @@ void OAGGraphWithUpdate(
     void (* callback)(const void *context OAG_SWIFT_CONTEXT) OAG_SWIFT_CC(swift),
     const void *context
 ) {
-    // TODO
-    callback(context);
+    // Keeps the attribute, and what the callback invalidates, until the callback returns.
+    const OAG::AttributeUse use;
+    const OAGAttribute previous = updatingAttribute;
+    const bool previousWasStale = updatingAttributeWasStale;
+    // The callback reads and outputs as the attribute. What it creates belongs to the current subgraph, and to the
+    // attribute only if that is a running rule (see adopt_locked).
+    updatingAttribute = attribute;
+    const bool previousCallbackOnly = updatingCallbackOnly;
+    updatingCallbackOnly = previous == OAGAttributeNil || previousCallbackOnly;
+    pthread_mutex_lock(&attributeLock);
+    const auto *entry = resolve_locked(attribute);
+    OAG::Graph *data = entry != nullptr ? entry->data : nullptr;
+    const OAGGraphRef graph = entry != nullptr ? entry->graph : nullptr;
+    updatingAttributeWasStale = entry != nullptr && entry->updating && entry->wasStale;
+    pthread_mutex_unlock(&attributeLock);
+    {
+        // No transaction of its own.
+        const OAG::Graph::UpdateScope scope(data, graph, false);
+        callback(context);
+    }
+    updatingAttribute = previous;
+    updatingAttributeWasStale = previousWasStale;
+    updatingCallbackOnly = previousCallbackOnly;
 }
 
 namespace {
@@ -1596,9 +1628,12 @@ bool OAGGraphAnyInputsChanged(const OAGAttribute *excluded_inputs, size_t count)
     }
     bool changed = false;
     pthread_mutex_lock(&attributeLock);
-    // The rule is running, so the use of its evaluation keeps `owner`.
+    // The rule is running or in OAGGraphWithUpdate, and the use of either keeps `owner`.
     for (const auto &[entry, observer] : inputs_locked(owner, excluded_inputs, count)) {
-        if (observer->known.observe(entry->generation, owner->update)) {
+        // A rule that is not running has not seen the change: its next evaluation must still find it.
+        if (!owner->updating) {
+            changed = changed || observer->known.generation != entry->generation;
+        } else if (observer->known.observe(entry->generation, owner->update)) {
             observer->heard = owner->update;
             changed = true;
         }
