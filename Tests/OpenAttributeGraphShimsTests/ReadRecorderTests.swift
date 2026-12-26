@@ -596,6 +596,34 @@ struct ReadRecorderTests {
     }
 
     @Test
+    func aSparedReaderHearsOfTheNextChangeFromOutside() {
+        let graph = Graph()
+        Subgraph(graph: graph).apply {
+            let switches = Switches()
+            let source = Attribute(value: 1)
+            let trigger = Attribute(value: 1)
+            let input = Attribute(WritingRule(source: source, switches: switches))
+            let second: Attribute<Int> = input[offset: { .of(&$0.second) }]
+            let rule = Attribute(SwitchedRule(trigger: trigger, input: second, switches: switches, log: Log()))
+            #expect(rule.value == 1)
+            switches.reads = false
+            for value in 2 ... 3 {
+                trigger.value = value
+                #expect(rule.value == value)
+            }
+            source.value = 2
+            #expect(rule.value == 4)
+            // The input's own store spares the reader.
+            _ = input.value
+            #expect(rule.value == 4)
+
+            input.value = Pair(first: 0, second: 100)
+            #expect(rule.value == 5)
+        }
+        withExtendedLifetime(graph) {}
+    }
+
+    @Test
     func aReadThatFindsNoValueIsHandedToo() {
         let graph = Graph()
         Subgraph(graph: graph).apply {

@@ -257,6 +257,8 @@ struct StoredAttribute {
     bool selfDestroyed = false;
     // The number of bytes an offset attribute covers, 0 if it was created without one.
     uint64_t size = 0;
+    // Everything that depends on the attribute, also through others, is stale or running: walk_observers can stop here.
+    bool observersMarked = false;
     // The graph that counts this attribute, null for offset and indirect ones. It outlives `graph`.
     OAG::Graph *data = nullptr;
     // While `updating`: it had a value when the evaluation started.
@@ -480,6 +482,24 @@ void note_read_as(ObservedGeneration &into, OAGAttribute readAs, uint64_t update
     }
 }
 
+// Called with attributeLock held, when the rule may no longer be stale: nothing above it can stop a walk any more. What
+// is above an attribute without the mark has none either, except while that one runs.
+void clear_marks_above(StoredAttribute *rule) {
+    std::vector<StoredAttribute *> pending{rule};
+    while (!pending.empty()) {
+        auto *entry = pending.back();
+        pending.pop_back();
+        for (const auto &record : entry->inputs) {
+            if (std::exchange(record.first->observersMarked, false)) pending.push_back(record.first);
+        }
+    }
+}
+
+// Called with attributeLock held, when the attribute has a new observer that is not running.
+void clear_marks(StoredAttribute *input) {
+    if (std::exchange(input->observersMarked, false)) clear_marks_above(input);
+}
+
 // Called with attributeLock held.
 ObservedGeneration *findOrAddObserver(StoredAttribute *input, StoredAttribute *owner, OAGAttribute readAs) {
     const ReadKey key = read_key(readAs);
@@ -490,6 +510,7 @@ ObservedGeneration *findOrAddObserver(StoredAttribute *input, StoredAttribute *o
     if (*cursor == nullptr) {
         *cursor = new ObservedGeneration{owner->id, readAs, key, nullptr};
         owner->inputs.emplace_back(input, *cursor);
+        if (!owner->updating) clear_marks(input);
     }
     (*cursor)->readAs = readAs;
     note_read_as(**cursor, readAs, owner->update);
@@ -511,25 +532,25 @@ void merge_record(ObservedGeneration &into, const ObservedGeneration &record) {
 // `stored`: the source is a rule that stores its own output. It spares an observer that did not add it as an input,
 // did not read it in its latest two evaluations, and in the latest one was neither lent it nor told that it changed.
 // A value read through another rule's context is that rule's input, so whoever borrowed it is not marked.
-void walk_observers(std::vector<OAGAttribute> pending, const StoredAttribute *stored) {
-    std::unordered_set<uint64_t> visited;
+void walk_observers(std::vector<OAGAttribute> pending, StoredAttribute *stored) {
+    bool spared = false;
     while (!pending.empty()) {
-        const OAGAttribute id = pending.back();
+        auto *input = findAttribute(pending.back());
         pending.pop_back();
-        if (!visited.insert(static_cast<uint64_t>(id)).second) continue;
-        auto *input = findAttribute(id);
-        if (input == nullptr) continue;
+        if (input == nullptr || std::exchange(input->observersMarked, true)) continue;
         for (auto *observer = input->observers; observer != nullptr; observer = observer->next) {
             auto *rule = findAttribute(observer->owner);
             if (rule == nullptr || rule->updating) continue;
             if (input == stored && !observer->explicitInput && observer->handed != rule->update &&
                 observer->known.update != rule->update && observer->readItself < rule->previousUpdate) {
+                spared = true;
                 continue;
             }
             rule->needsEvaluation = true;
             pending.push_back(rule->id);
         }
     }
+    if (spared) stored->observersMarked = false;
 }
 
 void invalidateObservers(StoredAttribute *source, bool stored = false) {
@@ -560,7 +581,9 @@ TakenValue invalidate_value_locked(StoredAttribute *entry) {
 // Called with attributeLock held. A value set from outside stands: a pending run of an external body, which an
 // invalidation asks for, must not replace it.
 void keep_set_value(StoredAttribute *entry) {
-    if (entry->external && !entry->updating) entry->needsEvaluation = false;
+    if (!entry->external || entry->updating) return;
+    entry->needsEvaluation = false;
+    clear_marks_above(entry);
 }
 
 // Called with attributeLock held, before a record of an input is deleted.
@@ -759,6 +782,7 @@ void keep_on_holder_locked(ObservedGeneration *observer) {
     observer->next = holder->observers;
     holder->observers = observer;
     owner->inputs.emplace_back(holder, observer);
+    if (!owner->updating) clear_marks(holder);
 }
 
 void destroy_attribute(StoredAttribute *entry) {
@@ -1769,6 +1793,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         pthread_mutex_lock(&attributeLock);
         entry->updating = false;
         entry->evaluated = true;
+        clear_marks_above(entry);
         drop_given_up_inputs(entry);
         // Ending the use runs destroy() and deinitializers, which may take the value away: evaluate again then, and
         // only then. A run that ended without a value, or an input they changed, could go on for ever.
