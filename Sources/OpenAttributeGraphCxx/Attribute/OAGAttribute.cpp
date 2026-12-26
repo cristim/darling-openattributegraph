@@ -23,6 +23,8 @@ extern "C" const void *OAGSwiftRuleValueMetadata(long index);
 extern "C" const void *OAGSwiftRuleBodyMetadata(long index);
 extern "C" uint32_t OAGSwiftRuleFlags(long index);
 extern "C" void OAGSwiftUpdateRule(long index, void *body, OAGAttribute attribute);
+// Implemented with the subgraphs (OAGSubgraph.cpp).
+OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph);
 
 namespace {
 thread_local OAGAttribute updatingAttribute = OAGAttributeNil;
@@ -772,11 +774,10 @@ OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * 
                                          reinterpret_cast<swift::OpaqueValue *>(const_cast<void *>(body)));
     }
     OAGSubgraphRef subgraph = OAGSubgraphGetCurrent();
-    OAGGraphRef graph = subgraph != nullptr ? OAGSubgraphGetGraph(subgraph) : nullptr;
     auto *entry = new StoredAttribute{0, type, storage, value != nullptr, isRule ? index : 0,
                                       bodyStorage, bodyType, false, isRule && bodyStorage != nullptr,
                                       OAGAttributeNil, OAGAttributeNil, 0,
-                                      value != nullptr ? 1u : 0u, nullptr, subgraph, graph, nullptr};
+                                      value != nullptr ? 1u : 0u, nullptr, subgraph, nullptr, nullptr};
     entry->external = isRule && (OAGSwiftRuleFlags(index) & OAGAttributeTypeFlagsExternal) != 0;
     // Its value comes from outside: only a read without a value, or an invalidation, runs its body.
     if (entry->external) {
@@ -784,6 +785,8 @@ OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * 
         entry->evaluated = true;
     }
     pthread_mutex_lock(&attributeLock);
+    // Under the lock: a release of the graph marks the subgraph first, or finds the attribute afterwards.
+    if (subgraph != nullptr) entry->graph = OAGSubgraphFindGraph(subgraph);
     registerAttribute(entry);
     pthread_mutex_unlock(&attributeLock);
     return entry->id;
