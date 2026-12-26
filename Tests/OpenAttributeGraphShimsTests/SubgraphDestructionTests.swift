@@ -319,4 +319,223 @@ struct SubgraphDestructionTests {
         doomed.invalidate()
         #expect(indirect.value == 7)
     }
+
+    // The dependency's rule runs inside the read; what it invalidates must outlast the read.
+    @Test(arguments: [true, false])
+    func aDependencyThatInvalidatesWhatIsBeingRead(invalidatesSource: Bool) {
+        let live = makeSubgraph()
+        let sourceSubgraph = makeSubgraph()
+        let indirectSubgraph = makeSubgraph()
+        defer { withExtendedLifetime((live, sourceSubgraph, indirectSubgraph)) {} }
+        let log = Log()
+        let source = makeProbe(in: sourceSubgraph, Probe(log: log))
+        let indirect = indirectSubgraph.apply { IndirectAttribute(source: source) }
+        indirect.dependency = live.apply {
+            Attribute(Reading {
+                (invalidatesSource ? sourceSubgraph : indirectSubgraph).invalidate()
+                return 0
+            }).identifier
+        }
+        #expect(indirect.value.number == 42)
+        #expect(log.destroys == 0)
+    }
+
+    // What the dependency's rule invalidated is destroyed before the source is read, not while its value is handed out.
+    @Test
+    func aValueReadThroughADependencyIsNotTakenAway() {
+        let live = makeSubgraph()
+        let sourceSubgraph = makeSubgraph()
+        let other = makeSubgraph()
+        defer { withExtendedLifetime((live, sourceSubgraph, other)) {} }
+        let source = makeProbe(in: sourceSubgraph, Probe(log: Log()))
+        _ = makeProbe(in: other, Probe(log: Log(), onDestroy: { source.invalidateValue() }))
+        let indirect = live.apply { IndirectAttribute(source: source) }
+        indirect.dependency = live.apply {
+            Attribute(Reading {
+                other.invalidate()
+                return 0
+            }).identifier
+        }
+        #expect(indirect.value.number == 42)
+    }
+
+    @Test
+    func aDeinitializerRunningDuringAnAssignmentIsDeferred() {
+        let subgraph = makeSubgraph()
+        defer { withExtendedLifetime(subgraph) {} }
+        let log = Log()
+        _ = makeProbe(in: subgraph, Probe(log: log))
+        var destroysDuringAssignment = -1
+        let whole = subgraph.apply {
+            Attribute(value: Pair(first: 0, second: Token(onDeinit: {
+                subgraph.invalidate()
+                destroysDuringAssignment = log.destroys
+            })))
+        }
+        let part = subgraph.apply { whole.unsafeOffset(at: MemoryLayout<Pair>.offset(of: \.second)!, as: Token.self) }
+        #expect(part.setValue(Token(8)))
+        #expect(destroysDuringAssignment == 0)
+        #expect(log.destroys == 1)
+    }
+
+    @Test
+    func theInvalidationCallbackStillFindsTheAttribute() {
+        let subgraph = makeSubgraph()
+        let attribute = makeProbe(in: subgraph, Probe(log: Log(), onValueDeinit: { subgraph.invalidate() }))
+        var found: [Bool] = []
+        graph.onInvalidation { found.append(AnyWeakAttribute($0).attribute != nil) }
+        attribute.invalidateValue()
+        #expect(found == [true])
+        #expect(AnyWeakAttribute(attribute.identifier).attribute == nil)
+    }
+
+    // A rule on another thread keeps everything alive until it ends.
+    @Test
+    func anEvaluationStartedDuringDestructionDefersTheRest() throws {
+        let doomed = makeSubgraph()
+        let live = makeSubgraph()
+        defer { withExtendedLifetime((doomed, live)) {} }
+        let log = Log()
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        let blocker = live.apply {
+            Attribute(Reading {
+                started.signal()
+                release.wait()
+                return 0
+            })
+        }
+        _ = makeProbe(in: doomed, Probe(log: log, onDestroy: {
+            Thread {
+                _ = blocker.value
+                finished.signal()
+            }.start()
+            started.wait()
+        }))
+        doomed.invalidate()
+        // Without it no thread was started and the wait below would never return.
+        try #require(log.destroys == 1)
+        #expect(log.value != nil)
+
+        #expect(log.body != nil)
+
+        release.signal()
+        finished.wait()
+        #expect(log.body == nil && log.value != nil)
+        #expect(log.destroys == 1)
+        graph.invalidate()
+        #expect(log.value == nil)
+    }
+
+    @Test
+    func attributesCreatedForAnInvalidatedSubgraphAreDestroyed() {
+        let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
+        let doomed = makeSubgraph()
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        doomed.invalidate()
+        let log = Log()
+        _ = makeProbe(in: doomed, Probe(log: log))
+        let part = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+
+        #expect(live.apply { Attribute(Reading { 1 }).value } == 1)
+        #expect(log.destroys == 1)
+        #expect(log.body == nil && log.value != nil)
+        #expect(AnyWeakAttribute(part.identifier).attribute == nil)
+        // Still alive here, so it was not its release that destroyed them.
+        #expect(!doomed.isValid)
+        graph.invalidate()
+        #expect(log.value == nil)
+    }
+
+    @Test
+    func anAttributeCreatedByARuleAfterItInvalidatedItsSubgraphIsDestroyed() {
+        let doomed = makeSubgraph()
+        let live = makeSubgraph()
+        let log = Log()
+        let rule = doomed.apply {
+            Attribute(Reading {
+                doomed.invalidate()
+                _ = makeProbe(in: doomed, Probe(log: log))
+                return 1
+            })
+        }
+        #expect(rule.value == 1)
+        #expect(live.apply { Attribute(Reading { 1 }).value } == 1)
+        #expect(log.destroys == 1)
+        #expect(!doomed.isValid)
+    }
+
+    #if os(Linux) || os(macOS)
+    @Test
+    func aStrongReadOfARuleDestroyedWithoutAValueAbortsAfterwards() async {
+        await #expect(processExitsWith: .signal(SIGABRT)) {
+            // A subgraph does not keep its graph alive.
+            let graph = Graph()
+            withExtendedLifetime(graph) {
+                let doomed = Subgraph(graph: graph)
+                let unread = doomed.apply { Attribute(Reading { 1 }) }
+                doomed.invalidate()
+                // The value has to be used, or nothing loads it.
+                fputs("\(unread.value)", stderr)
+            }
+        }
+    }
+    #endif
+
+    @Test
+    func aStrongReadOfADestroyedAttributeGivesItsLastValue() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let gone = doomed.apply { Attribute(value: 5) }
+        let reader = live.apply { Attribute(Reading { gone.value }) }
+        #expect(reader.value == 5)
+        doomed.invalidate()
+        reader.invalidateValue()
+        #expect(reader.value == 5)
+        #expect(gone.changedValue() == (5, false))
+    }
+
+    @Test
+    func aDestroyedRuleKeepsItsLastValueAndDoesNotRunAgain() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let source = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        var runs = 0
+        let rule = doomed.apply {
+            Attribute(Reading {
+                runs += 1
+                return source.value.first
+            })
+        }
+        let pair = doomed.apply { Attribute(value: Pair(first: 7, second: Token())) }
+        let part = live.apply { pair.unsafeOffset(at: 0, as: Int.self) }
+        #expect(rule.value == 1)
+        source.value = Pair(first: 2, second: Token())
+        doomed.invalidate()
+        #expect(rule.value == 1)
+        #expect(runs == 1)
+        #expect(part.value == 7)
+        #expect(AnyWeakAttribute(rule.identifier).attribute == nil)
+    }
+
+    @Test
+    func aKeptValueIsReleasedWithItsGraph() {
+        weak var held: Token?
+        do {
+            let graph = Graph()
+            let subgraph = Subgraph(graph: graph)
+            withExtendedLifetime((graph, subgraph)) {
+                let token = Token()
+                held = token
+                _ = subgraph.apply { Attribute(value: token) }
+                subgraph.invalidate()
+            }
+            #expect(held != nil)
+        }
+        #expect(held == nil)
+    }
 }
