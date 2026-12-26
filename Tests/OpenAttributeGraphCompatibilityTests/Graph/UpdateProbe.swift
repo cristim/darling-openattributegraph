@@ -101,9 +101,10 @@ private func iterator(_ function: String, _ handle: Handle) -> (Handle, String) 
     buffer.initializeMemory(as: UInt8.self, repeating: 0, count: size)
     #if arch(x86_64)
     typealias Indirect = @convention(c) (Handle, Handle) -> Void
-    symbol(function, Indirect.self)(buffer, handle)
-    let written = (0 ..< size).last { buffer.load(fromByteOffset: $0, as: UInt8.self) != 0 }
-    if let written { return (buffer, "indirect, last nonzero byte \(written)") }
+    if function == "AGTreeElementMakeChildIterator" { // measured in p29: written through a hidden pointer
+        symbol(function, Indirect.self)(buffer, handle)
+        return (buffer, "indirect")
+    }
     typealias Registers = @convention(c) (Handle) -> lldiv_t
     let pair = symbol(function, Registers.self)(handle)
     buffer.storeBytes(of: pair, as: lldiv_t.self)
