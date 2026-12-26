@@ -1086,7 +1086,6 @@ void search_expand_locked(const StoredAttribute *node, OAGSearchOptions options,
     if (options & OAGSearchOptionsSearchOutputs) {
         // Reads through an indirect attribute are recorded on its source.
         const auto *holder = indirect ? record_holder_locked(node->id) : node;
-        if (holder == nullptr) return;
         for (auto *observer = holder->observers; observer != nullptr; observer = observer->next) {
             if (indirect && !reads_through_locked(observer->key.attribute, node->id)) continue;
             const auto *owner = findAttribute(observer->owner);

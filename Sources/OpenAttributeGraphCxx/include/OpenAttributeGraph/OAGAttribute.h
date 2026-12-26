@@ -10,8 +10,8 @@
 #include <OpenAttributeGraph/OAGAttributeFlags.h>
 #include <OpenAttributeGraph/OAGCachedValueOptions.h>
 #include <OpenAttributeGraph/OAGGraph.h>
-#include <OpenAttributeGraph/OAGSearchOptions.h>
 #include <OpenAttributeGraph/OAGInputOptions.h>
+#include <OpenAttributeGraph/OAGSearchOptions.h>
 #include <OpenAttributeGraph/OAGTypeID.h>
 #include <OpenAttributeGraph/OAGValue.h>
 #include <OpenAttributeGraph/OAGValueOptions.h>
