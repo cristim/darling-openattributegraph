@@ -23,6 +23,19 @@ private struct Visitor: AttributeBodyVisitor {
 @_silgen_name("OAGGraphCreateAttribute")
 private func createAttribute(index: Int, body: UnsafeRawPointer, value: UnsafeRawPointer?) -> AnyAttribute
 
+private struct ClosureStorage {
+    var thunk: UnsafeRawPointer
+    var context: UnsafeRawPointer?
+}
+
+@_silgen_name("OAGRetainClosure")
+private func retainClosure(_ body: @escaping () -> Void) -> ClosureStorage
+
+@_silgen_name("OAGReleaseClosure")
+private func releaseClosure(_ closure: ClosureStorage)
+
+private final class Token {}
+
 /// A graph and an applied subgraph.
 private func scene(_ body: (Graph, Subgraph) -> Void) {
     let graph = Graph()
@@ -34,6 +47,20 @@ private func scene(_ body: (Graph, Subgraph) -> Void) {
 @MainActor
 @Suite(.enabled(if: attributeGraphVendor == .oag), .serialized)
 struct GraphEntryPointTests {
+    @Test
+    func aRetainedClosureLivesUntilItIsReleased() {
+        weak var token: Token?
+        let storage: ClosureStorage
+        do {
+            let held = Token()
+            token = held
+            storage = retainClosure { _ = held }
+        }
+        #expect(token != nil)
+        releaseClosure(storage)
+        #expect(token == nil)
+    }
+
     @Test
     func visitBodyGivesTheVisitorTheBodyOfARuleAndOfAnExternal() {
         scene { _, _ in
