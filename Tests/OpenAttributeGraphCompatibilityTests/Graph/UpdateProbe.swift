@@ -264,66 +264,128 @@ private func valueTaken(_ question: String, cancels: Bool) {
     }
 }
 
-/// `outer` reads `flag`, and `a` while the flag is 1. Both change, the flag to 0.
-private func gated(_ question: String, flagIsARule: Bool, aFirst: Bool = false) {
-    scene { _, _ in
-        let gate = Attribute(value: 1)
-        let flag = flagIsARule ? rule(question, "flag") { step, _ in step.store(gate.value) } : gate
-        let input = Attribute(value: 1)
-        let a = canceller(question, "a", input, cancels: { _ in false })
-        let outer = rule(question, "outer") { step, n in
-            if aFirst, n == 1 { _ = a.value }
-            step.store(flag.value == 1 ? a.value : 0)
-        }
-        read(question, "outer", outer)
-        gate.value = 0
-        input.value = 2
-        read(question, "outer", outer)
-        state(question, "a", a)
-        input.value = 3
-        read(question, "outer", outer)
-        state(question, "a", a)
+private let bit = AnyAttribute.Flags(rawValue: 1)
+
+private func flagged(_ attributes: [Attribute<Int>]) {
+    for attribute in attributes {
+        attribute.flags = bit
+        _ = attribute.value
     }
 }
 
-/// Deadlines on both handles of a shared pair, set in the given order; a rule of each asks.
-private func pair(_ question: String, _ own: UInt64, _ other: UInt64, ownFirst: Bool) {
-    scene { graph, _ in
-        let shared = Graph(shared: graph)
-        if ownFirst { setDeadline(own) }
-        setDeadline(other, handle(shared))
-        if !ownFirst { setDeadline(own) }
-        let subgraph = Subgraph(graph: shared)
-        let a = rule(question, "a") { step, _ in probe("\(question).own", passed()); step.store(1) }
-        let b = subgraph.apply { rule(question, "b") { step, _ in probe("\(question).shared", passed()); step.store(1) } }
-        read(question, "a", a)
-        read(question, "b", b)
-        probe("\(question).values", "own=\(deadline()) shared=\(deadline(handle(shared)))")
-        withExtendedLifetime((shared, subgraph)) {}
+/// `outer` reads `a` (of `ext`) and `b`; the second run of `b` sets `ext`. With `cancels`, `outer` cancels its second run.
+private func setWhileInputsRun(_ question: String, cancels: Bool) {
+    scene { _, _ in
+        let ext = Attribute(value: 1)
+        let input = Attribute(value: 1)
+        let a = rule(question, "a") { step, _ in step.store(10 * ext.value) }
+        let b = rule(question, "b") { step, n in
+            step.store(input.value)
+            if n == 3 { probe("\(question).set", ext.setValue(9)) }
+        }
+        let outer = rule(question, "outer") { step, n in
+            step.store(a.value + b.value)
+            if cancels, n == 2 { cancel() }
+        }
+        read(question, "outer", outer)
+        input.value = 2
+        read(question, "outer", outer)
+        input.value = 3
+        read(question, "outer", outer)
+        state(question, "a", a)
+        read(question, "outer", outer)
+    }
+}
+
+/// A subgraph update in which a rule visited later sets the input of one visited before.
+private func setInSubgraphUpdate(_ question: String, cancels: Bool) {
+    scene { _, subgraph in
+        let ext = Attribute(value: 1)
+        let input = Attribute(value: 1)
+        let setter = rule(question, "setter") { step, n in
+            step.store(input.value)
+            if n == 2 { probe("\(question).set", ext.setValue(9)) }
+        }
+        let canceller = canceller(question, "canceller", input, cancels: { cancels && $0 == 2 })
+        let early = rule(question, "early") { step, _ in step.store(ext.value + input.value) }
+        let all = [("setter", setter), ("canceller", canceller), ("early", early)]
+        flagged(all.map(\.1))
+        input.value = 2
+        for pass in 1 ... 2 {
+            probe("\(question).update", pass)
+            subgraph.update(flags: bit)
+            for (label, attribute) in all { state(question, label, attribute) }
+            probe("\(question).dirty", subgraph.isDirty(flags: bit))
+        }
     }
 }
 
 @MainActor
 @Suite(.enabled(if: compatibilityTestEnabled), .serialized)
 struct UpdateProbe {
-    @Test func g_t1_flagExternal() { gated("t1", flagIsARule: false) }
-    @Test func g_t2_flagRule() { gated("t2", flagIsARule: true) }
-    @Test func g_t3_aFirst() { gated("t3", flagIsARule: true, aFirst: true) }
+    @Test func g_u1_cancelled() { setWhileInputsRun("u1c", cancels: true) }
+    @Test func g_u1_plain() { setWhileInputsRun("u1p", cancels: false) }
+    @Test func g_u2_cancelled() { setInSubgraphUpdate("u2c", cancels: true) }
+    @Test func g_u2_plain() { setInSubgraphUpdate("u2p", cancels: false) }
 
-    @Test func g_t4_ownPastFirst() { pair("t4a", 1, farAway, ownFirst: true) }
-    @Test func g_t4_ownPastLast() { pair("t4b", 1, farAway, ownFirst: false) }
-    @Test func g_t4_sharedPastFirst() { pair("t4c", farAway, 1, ownFirst: false) }
-    @Test func g_t4_sharedPastLast() { pair("t4d", farAway, 1, ownFirst: true) }
-
-    // t5: a first run that is cancelled and has read nothing.
-    @Test func g_t5_nothingRead() {
+    // u3: an input's run reads for the rule that waits for it.
+    @Test func g_u3_readForOuter() {
         scene { _, _ in
-            let a = rule("t5", "a") { step, n in
-                step.store(n)
-                if n == 1 { cancel() }
+            let ext = Attribute(value: 1)
+            let input = Attribute(value: 1)
+            var outer: Attribute<Int>!
+            let b = rule("u3", "b") { step, n in
+                step.store(input.value)
+                if n == 2 { probe("u3.for", AnyRuleContext(attribute: outer.identifier)[ext]) }
             }
-            read("t5", "a", a)
-            read("t5", "a", a)
+            outer = rule("u3", "outer") { step, _ in
+                _ = b.value
+                let (value, changed) = ext.changedValue()
+                probe("u3.ext", "\(value) changed=\(changed)")
+                step.store(value)
+            }
+            read("u3", "outer", outer)
+            ext.value = 2
+            input.value = 2
+            read("u3", "outer", outer)
+        }
+    }
+
+    // u4: an input's run invalidates the subgraph of another input that is still to come.
+    @Test func g_u4_invalidated() {
+        scene { graph, _ in
+            let input = Attribute(value: 1)
+            let child = Subgraph(graph: graph)
+            var gone = false
+            let host = rule("u4", "host") { step, n in
+                step.store(input.value)
+                if n == 2 {
+                    gone = true
+                    child.invalidate()
+                }
+            }
+            let c = child.apply { rule("u4", "c") { step, _ in step.store(100 + input.value) } }
+            let outer = rule("u4", "outer") { step, _ in
+                let first = host.value
+                step.store(gone ? first : first + c.value)
+            }
+            read("u4", "outer", outer)
+            input.value = 2
+            read("u4", "outer", outer)
+            probe("u4.runs", "c=\(runs["c"] ?? 0)")
+            withExtendedLifetime(child) {}
+        }
+    }
+
+    // u5: the order in which inputs are updated: by creation or by read.
+    @Test func g_u5_order() {
+        scene { _, _ in
+            let input = Attribute(value: 1)
+            let made = ["first", "second", "third"].map { label in canceller("u5", label, input, cancels: { _ in false }) }
+            let outer = rule("u5", "outer") { step, _ in step.store(made[1].value + made[2].value + made[0].value) }
+            read("u5", "outer", outer)
+            input.value = 2
+            read("u5", "outer", outer)
         }
     }
 }
