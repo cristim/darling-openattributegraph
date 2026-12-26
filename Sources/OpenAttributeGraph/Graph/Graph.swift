@@ -70,6 +70,17 @@ private func graphRuleType(_ index: Int) -> GraphRuleType {
     Unmanaged<GraphRuleType>.fromOpaque(UnsafeRawPointer(bitPattern: index & ~1)!).takeUnretainedValue()
 }
 
+// Each attribute holds a reference to its rule type, so the one `typeIndex` returns can be given up after creating.
+@_cdecl("OAGSwiftRetainRuleType")
+func OAGSwiftRetainRuleType(_ index: Int) {
+    _ = Unmanaged.passUnretained(graphRuleType(index)).retain()
+}
+
+@_cdecl("OAGSwiftReleaseRuleType")
+func OAGSwiftReleaseRuleType(_ index: Int) {
+    Unmanaged.passUnretained(graphRuleType(index)).release()
+}
+
 @_cdecl("OAGSwiftRuleValueMetadata")
 func OAGSwiftRuleValueMetadata(_ index: Int) -> UnsafeRawPointer {
     UnsafeRawPointer(graphRuleType(index).valueType)

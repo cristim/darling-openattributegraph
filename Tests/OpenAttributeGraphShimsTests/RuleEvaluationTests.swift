@@ -149,6 +149,7 @@ struct RuleEvaluationTests {
         let graph = Graph()
         let otherGraph = Graph()
         let subgraph = Subgraph(graph: graph)
+        defer { withExtendedLifetime(subgraph) {} }
         let otherSubgraph = Subgraph(graph: otherGraph)
         var handled = 0
         subgraph.apply {
