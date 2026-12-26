@@ -35,7 +35,8 @@ _invalidation_callback(nullptr),
 _update_callback(nullptr),
 _needsUpdate(0),
 _deadline(UINT64_MAX),
-_isInvalid(false) {
+_isInvalid(false),
+_isClosing(false) {
     pthread_mutex_lock(&contextsLock);
     if (graph._contexts.empty()) liveGraphs.push_back(&graph);
     graph._contexts.push_back(this);
@@ -99,6 +100,20 @@ std::vector<const OAG::Graph *> OAG::Graph::live_graphs() {
 bool OAG::Graph::has_contexts() const OAG_NOEXCEPT {
     pthread_mutex_lock(&contextsLock);
     const bool result = !_contexts.empty();
+    pthread_mutex_unlock(&contextsLock);
+    return result;
+}
+
+// Under the lock: has_open_contexts reads the flags of all contexts of the graph.
+void OAG::Graph::Context::set_closing() OAG_NOEXCEPT {
+    pthread_mutex_lock(&contextsLock);
+    _isClosing = true;
+    pthread_mutex_unlock(&contextsLock);
+}
+
+bool OAG::Graph::has_open_contexts() const OAG_NOEXCEPT {
+    pthread_mutex_lock(&contextsLock);
+    const bool result = std::any_of(_contexts.begin(), _contexts.end(), [](auto *c) { return !c->is_closing(); });
     pthread_mutex_unlock(&contextsLock);
     return result;
 }

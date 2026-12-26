@@ -51,6 +51,8 @@ public:
         // In mach time; UINT64_MAX is none.
         std::atomic<uint64_t> _deadline;
         bool _isInvalid;
+        // Set once, when invalidation or release starts.
+        bool _isClosing;
     public:
         static Context &from_cf(OAGGraphRef graph) OAG_NOEXCEPT;
         Context(Graph &graph) OAG_NOEXCEPT;
@@ -119,6 +121,12 @@ public:
         void setInvalid(bool invalid) OAG_NOEXCEPT {
             _isInvalid = invalid;
         }
+
+        bool is_closing() const OAG_NOEXCEPT {
+            return _isClosing;
+        }
+
+        void set_closing() OAG_NOEXCEPT;
     };
     #if OAG_TARGET_CPU_WASM32
     static_assert(sizeof(Context) == 0x38);
@@ -172,6 +180,8 @@ public:
     DestructionQueue destruction;
 
     bool has_contexts() const OAG_NOEXCEPT;
+    // One that is not being invalidated or released.
+    bool has_open_contexts() const OAG_NOEXCEPT;
     uint64_t earliest_deadline() const OAG_NOEXCEPT;
     // False outside an update.
     static bool deadline_passed() OAG_NOEXCEPT;
