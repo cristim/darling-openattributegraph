@@ -38,6 +38,11 @@ static const CFStringRef OAGDescriptionAllGraphs OAG_SWIFT_NAME(OAGGraphRef.desc
 
 #endif
 
+// Behind Graph.graphvizDescription(includeValues:).
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+CFStringRef OAGGraphCopyGraphvizDescription(OAGGraphRef graph, bool include_values) CF_RETURNS_RETAINED;
+
 // Behind Graph.stackDescription(maxFrames:).
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT

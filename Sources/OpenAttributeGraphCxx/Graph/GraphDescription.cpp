@@ -8,6 +8,12 @@
 #include <OpenAttributeGraphCxx/Misc/assert.hpp>
 #include <OpenAttributeGraphCxx/Runtime/metadata.hpp>
 #include "../Attribute/AttributeSnapshot.hpp"
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+// Graph.swift: the description of the value of that type at `value`, to be freed. Null for a body without its own.
+extern "C" char *OAGSwiftCopyDescription(const void *type, const void *value, bool isBody);
 
 namespace {
 void append(CFMutableStringRef text, const char *part) {
@@ -28,6 +34,86 @@ void append_attribute(CFMutableStringRef text, OAGAttribute attribute,
     append(text, " -> ");
     append_type(text, valueType);
 }
+
+// As on macOS: cut after `limit` bytes, at a character boundary, and then the quotes are escaped.
+std::string limited(const std::string &text, size_t limit) {
+    size_t end = text.size();
+    if (end > limit) {
+        for (end = limit; end > 0 && (text[end] & 0xc0) == 0x80; --end) {}
+    }
+    std::string result;
+    for (size_t i = 0; i < end; ++i) {
+        if (text[i] == '"') result += '\\';
+        result += text[i];
+    }
+    if (end < text.size()) result += "\u2026";
+    return result;
+}
+
+std::string type_name(const OAG::swift::metadata *type) {
+    CFMutableStringRef name = CFStringCreateMutable(CFAllocatorGetDefault(), 0);
+    type->append_description(name);
+    std::string result(CFStringGetMaximumSizeForEncoding(CFStringGetLength(name), kCFStringEncodingUTF8) + 1, '\0');
+    CFStringGetCString(name, result.data(), result.size(), kCFStringEncodingUTF8);
+    result.resize(std::strlen(result.c_str()));
+    CFRelease(name);
+    return result;
+}
+
+// The description of the value, or of a body that has its own. Empty if there is neither.
+bool describe(const OAG::swift::metadata *type, const void *value, bool isBody, std::string &result) {
+    if (value == nullptr) return false;
+    char *text = OAGSwiftCopyDescription(type, value, isBody);
+    if (text == nullptr) return false;
+    result = text;
+    free(text);
+    return true;
+}
+
+std::string dot_description(const OAG::GraphSnapshot &snapshot, size_t limit) {
+    std::string text = "digraph {\n";
+    for (const auto &node : snapshot.nodes) {
+        const std::string name = "_" + std::to_string(node.id);
+        std::string body, value;
+        // The description of the body type that macOS gives an attribute set from outside.
+        if ((node.typeFlags & OAGAttributeTypeFlagsExternal) != 0) body = "External value";
+        else if (!describe(node.bodyType, node.body, true, body)) body = type_name(node.bodyType);
+        text += "  " + name + "[label=\"" + std::to_string(node.id) + ": " + limited(body, limit);
+        if (describe(node.valueType, node.value, false, value)) text += " \u2192 " + limited(value, limit);
+        text += "\"";
+        if (node.updating) text += " fillcolor=cyan";
+        const std::string style = node.hasValue ? "bold" : "dashed";
+        text += " style=\"" + style + (node.updating ? ",filled\"" : "\"");
+        if (node.stale) text += " color=red";
+        text += "];\n";
+        for (const auto &input : node.inputs) {
+            text += "  _" + std::to_string(input.source) + " -> " + name + "[";
+            if (input.changed) text += " color=red";
+            if (input.through) text += " label=\"@" + std::to_string(input.offset) + "\"";
+            text += "];\n";
+        }
+    }
+    for (const auto &indirect : snapshot.indirects) {
+        const std::string name = "_" + std::to_string(indirect.id);
+        text += "  " + name + "[label=\"" + std::to_string(indirect.id) + "\" shape=box];\n";
+        text += "  _" + std::to_string(indirect.source.source) + " -> " + name + "[label=\"@" +
+            std::to_string(indirect.source.offset) + "\"];\n";
+    }
+    return text + "}\n";
+}
+
+// The default of "truncation-limit".
+constexpr size_t kTruncationLimit = 1024;
+}
+
+CFStringRef OAGGraphCopyGraphvizDescription(OAGGraphRef graph, bool include_values) {
+    if (graph->context.isInvalid()) {
+        OAG::precondition_failure("invalidated graph");
+    }
+    const auto snapshot = OAG::snapshot_graph(graph->context.get_graph(), include_values);
+    CFMutableStringRef text = CFStringCreateMutable(CFAllocatorGetDefault(), 0);
+    append(text, dot_description(snapshot, kTruncationLimit).c_str());
+    return text;
 }
 
 CFStringRef OAGGraphCopyStackDescription(long max_frames) {

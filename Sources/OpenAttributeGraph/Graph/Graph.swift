@@ -114,6 +114,22 @@ func OAGSwiftCopyTypeObject(_ type: UnsafeRawPointer) -> UnsafeRawPointer {
     return UnsafeRawPointer(Unmanaged.passRetained(object).toOpaque())
 }
 
+// For graph descriptions. A body without a description of its own is named by its type.
+@_cdecl("OAGSwiftCopyDescription")
+func OAGSwiftCopyDescription(
+    _ type: UnsafeRawPointer,
+    _ value: UnsafeRawPointer,
+    _ isBody: Bool
+) -> UnsafeMutablePointer<CChar>? {
+    func describe<T>(_: T.Type) -> String? {
+        if isBody, !((T.self as Any.Type) is any CustomStringConvertible.Type) { return nil }
+        let value = value.assumingMemoryBound(to: T.self).pointee
+        // What the description reads is no input of a running rule.
+        return Graph.withoutUpdate { String(describing: value) }
+    }
+    return _openExistential(unsafeBitCast(type, to: Any.Type.self), do: describe).map { strdup($0) }
+}
+
 @_cdecl("OAGSwiftRuleFlags")
 func OAGSwiftRuleFlags(_ index: Int) -> UInt32 {
     graphRuleType(index).flags.rawValue
@@ -336,14 +352,27 @@ extension Graph {
 
 import Foundation
 
+private func string(_ text: CFString) -> String {
+    #if canImport(ObjectiveC)
+    text as NSString as String
+    #else
+    unsafeBitCast(text, to: NSString.self) as String
+    #endif
+}
+
 extension Graph {
+    /// The attributes of this graph and their inputs in the DOT language.
+    public func graphvizDescription(includeValues: Bool) -> String {
+        string(__OAGGraphCopyGraphvizDescription(self, includeValues))
+    }
+
+    public func print(includeValues: Bool) {
+        Swift.print(graphvizDescription(includeValues: includeValues))
+    }
+
     /// The rules that this thread is running, innermost first, with the inputs of the innermost. Empty outside one.
     public static func stackDescription(maxFrames: Int) -> String {
-        #if canImport(ObjectiveC)
-        __OAGGraphCopyStackDescription(maxFrames) as NSString as String
-        #else
-        unsafeBitCast(__OAGGraphCopyStackDescription(maxFrames), to: NSString.self) as String
-        #endif
+        string(__OAGGraphCopyStackDescription(maxFrames))
     }
 
     public static func printStack(maxFrames: Int) {
@@ -371,7 +400,7 @@ extension Graph {
         let url = URL(fileURLWithPath: path)
         do {
             try data.write(to: url, options: [])
-            print("Wrote graph data to \"\(path)\".")
+            Swift.print("Wrote graph data to \"\(path)\".")
         } catch {}
         #endif
     }
