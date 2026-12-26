@@ -260,7 +260,8 @@ struct StoredAttribute {
     bool selfDestroyed = false;
     // The number of bytes an offset attribute covers, 0 if it was created without one.
     uint64_t size = 0;
-    // Everything that depends on the attribute, also through others, is stale or running: walk_observers can stop here.
+    // Everything that depends on the attribute, also through others, is running, or stale and neither cancelled nor
+    // settled: walk_observers can stop here.
     bool observersMarked = false;
     // The graph that counts this attribute, null for offset and indirect ones. It outlives `graph`.
     OAG::Graph *data = nullptr;
@@ -271,6 +272,8 @@ struct StoredAttribute {
     // The inputs of the rule are being brought up to date before it runs. It cannot be entered again, but it is not
     // running: what is read for it now is new to its run.
     bool refreshing = false;
+    // Stale after a subgraph update with a cancel in it: updates and dirty checks leave it until it is marked again.
+    bool settled = false;
     // The key of the attribute in cachedAttributes, while it is there.
     std::optional<CacheKey> cacheKey;
     // Where it waits to be destroyed: with `data`, else with the graph of its owner subgraph (see adopt_locked).
@@ -490,8 +493,8 @@ void note_read_as(ObservedGeneration &into, OAGAttribute readAs, uint64_t update
     }
 }
 
-// Called with attributeLock held, when the rule may no longer be stale: nothing above it can stop a walk any more. What
-// is above an attribute without the mark has none either, except while that one runs.
+// Called with attributeLock held, when the rule may no longer be stale, or is settled: nothing above it can stop a walk
+// any more. What is above an attribute without the mark has none either, except while that one runs.
 void clear_marks_above(StoredAttribute *rule) {
     std::vector<StoredAttribute *> pending{rule};
     while (!pending.empty()) {
@@ -536,7 +539,9 @@ void merge_record(ObservedGeneration &into, const ObservedGeneration &record) {
 }
 
 // Called with attributeLock held.
-void mark_stale_locked(StoredAttribute *rule) {
+// `unsettle`: false when a rule storing its own output is the cause, which a subgraph update does not come back for.
+void mark_stale_locked(StoredAttribute *rule, bool unsettle = true) {
+    if (unsettle || !rule->needsEvaluation) rule->settled = false;
     rule->needsEvaluation = true;
     rule->cancelled = false;
 }
@@ -548,6 +553,7 @@ void mark_stale_locked(StoredAttribute *rule) {
 // A value read through another rule's context is that rule's input, so whoever borrowed it is not marked.
 void walk_observers(std::vector<OAGAttribute> pending, StoredAttribute *stored) {
     bool spared = false;
+    std::unordered_set<StoredAttribute *> settled;
     while (!pending.empty()) {
         auto *input = findAttribute(pending.back());
         pending.pop_back();
@@ -560,11 +566,14 @@ void walk_observers(std::vector<OAGAttribute> pending, StoredAttribute *stored) 
                 spared = true;
                 continue;
             }
-            mark_stale_locked(rule);
+            mark_stale_locked(rule, stored == nullptr);
+            if (rule->settled) settled.insert(rule);
             pending.push_back(rule->id);
         }
     }
     if (spared) stored->observersMarked = false;
+    // A change from elsewhere has to reach these.
+    for (auto *rule : settled) clear_marks_above(rule);
 }
 
 void invalidateObservers(StoredAttribute *source, bool stored = false) {
@@ -587,7 +596,7 @@ TakenValue invalidate_value_locked(StoredAttribute *entry) {
     } else {
         count_change_locked(entry);
         entry->needsEvaluation = entry->external;
-        entry->cancelled = false;
+        entry->cancelled = entry->settled = false;
     }
     invalidateObservers(entry);
     return taken;
@@ -1249,7 +1258,7 @@ std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraph
         if (wanted.count(entry->subgraph) == 0) continue;
         if (onlyDirty) {
             const bool isRule = entry->ruleIndex != 0 && entry->body != nullptr;
-            if (!isRule || entry->updating || entry->refreshing || (entry->evaluated && !entry->needsEvaluation)) continue;
+            if (!isRule || entry->updating || entry->refreshing || (entry->evaluated && (!entry->needsEvaluation || entry->settled))) continue;
         }
         // An apply or update keeps what it lists, also if its own callbacks invalidate it.
         hold_locked(entry->queue);
@@ -1259,6 +1268,16 @@ std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraph
     // The list is newest first; evaluate in creation order, as inputs are created before the rules that read them.
     std::reverse(result.begin(), result.end());
     return result;
+}
+
+// For an attribute that the caller's use keeps.
+void OAGAttributesSettle(OAGAttribute attribute) {
+    pthread_mutex_lock(&attributeLock);
+    if (auto *entry = findAttribute(attribute)) {
+        entry->settled = entry->needsEvaluation;
+        if (entry->settled) clear_marks_above(entry);
+    }
+    pthread_mutex_unlock(&attributeLock);
 }
 
 // One pass over the attributes, however many subgraphs go.

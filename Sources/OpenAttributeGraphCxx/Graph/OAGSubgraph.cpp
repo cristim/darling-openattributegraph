@@ -23,6 +23,7 @@
 // Implemented with the attributes (OAGAttribute.cpp).
 std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs, OAGAttributeFlags flags,
                                                    bool onlyDirty);
+void OAGAttributesSettle(OAGAttribute attribute);
 void OAGAttributesInvalidateSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs);
 void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph);
 void OAGAttributesForgetTree(OAG::Graph *graph, uint64_t record);
@@ -497,9 +498,14 @@ void OAGSubgraphUpdate(OAGSubgraphRef cf_subgraph, OAGAttributeFlags flags) {
             const OAGGraphRef ref = OAGSubgraphFindGraph(cf_subgraph, &graph);
             transaction.emplace(graph, ref);
         }
-        for (OAGAttribute attribute : dirty) {
-            // GUESS: an update inside a rule is no read of that rule.
-            OAGGraphUpdateValue(attribute);
+        // Newest first.
+        for (auto attribute = dirty.rbegin(); attribute != dirty.rend(); ++attribute) {
+            // GUESS: an update inside a rule is no read of that rule, and a cancel in it does not cancel the rule.
+            OAG::Graph::UpdateScope visit(nullptr, nullptr, false);
+            visit.catches_cancel = true;
+            OAGGraphUpdateValue(*attribute);
+            // What a cancel left stale is not tried again.
+            if (visit.cancelled) OAGAttributesSettle(*attribute);
         }
     }
 }

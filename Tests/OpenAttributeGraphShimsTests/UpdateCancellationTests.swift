@@ -56,11 +56,13 @@ private func isDirty(_ attribute: Attribute<Int>) -> Bool {
 /// An external attribute that reads nothing, and cancels in its first run.
 private struct CancellingBody: _AttributeBody {
     let log: Log
+    var cancels = 1
 
     static func _update(_ body: UnsafeMutableRawPointer, attribute _: AnyAttribute) {
-        let n = body.assumingMemoryBound(to: CancellingBody.self).pointee.log.run("external")
+        let this = body.assumingMemoryBound(to: CancellingBody.self).pointee
+        let n = this.log.run("external")
         withUnsafePointer(to: n) { Graph.setOutputValue($0) }
-        if n == 1 { __OAGGraphCancelUpdate() }
+        if n == this.cancels { __OAGGraphCancelUpdate() }
     }
 }
 
@@ -588,6 +590,159 @@ struct UpdateCancellationTests {
             input.value = 2
             #expect(outer.value == 2)
             #expect(log.seen == ["false"])
+        }
+    }
+
+    @Test
+    func aSubgraphUpdateVisitsNewestFirstAndDoesNotRetry() {
+        scene { _, subgraph, log in
+            let flags = AnyAttribute.Flags(rawValue: 1)
+            let input = Attribute(value: 1)
+            func ordered(_ label: String, cancels: Bool) -> Attribute<Int> {
+                rule(log, label) { step, n in
+                    log.seen.append(label)
+                    step.store(100 + input.value)
+                    if cancels && n > 1 { __OAGGraphCancelUpdate() }
+                }
+            }
+            let all = [ordered("a", cancels: false), ordered("b", cancels: true), ordered("c", cancels: false)]
+            for attribute in all {
+                attribute.flags = flags
+                _ = attribute.value
+            }
+            input.value = 2
+            log.seen = []
+            subgraph.update(flags: flags)
+            #expect(log.seen == ["c", "b", "a"])
+            #expect(!subgraph.isDirty(flags: flags))
+            subgraph.update(flags: flags)
+            #expect(log.seen == ["c", "b", "a"])
+            #expect(isDirty(all[1]))
+        }
+    }
+
+    @Test
+    func aSubgraphUpdateLeavesTheReadersOfACancelledRule() {
+        scene { graph, subgraph, log in
+            let flags = AnyAttribute.Flags(rawValue: 1)
+            let input = Attribute(value: 1)
+            let b = canceller(log, "b", input)
+            let x = rule(log, "x") { step, _ in step.store(b.value) }
+            let y = rule(log, "y") { step, _ in step.store(x.value) }
+            let c = canceller(log, "c", input, cancels: { _ in false })
+            for attribute in [b, x, y, c] {
+                attribute.flags = flags
+                _ = attribute.value
+            }
+            input.value = 2
+            subgraph.update(flags: flags)
+            #expect(log.runs == ["b": 3, "x": 2, "y": 1, "c": 2])
+            #expect(isDirty(y) && !isDirty(x) && !isDirty(b))
+            #expect(!subgraph.isDirty(flags: flags))
+            input.value = 3
+            #expect(subgraph.isDirty(flags: flags))
+            subgraph.update(flags: flags)
+            #expect(log.runs == ["b": 4, "x": 3, "y": 2, "c": 3])
+        }
+    }
+
+    @Test
+    func aRuleStaleAgainAfterACleanRunIsDirty() {
+        scene { _, subgraph, log in
+            let flags = AnyAttribute.Flags(rawValue: 1)
+            let input = Attribute(value: 1)
+            let extra = rule(log, "extra") { step, _ in step.store(input.value) }
+            let a = canceller(log, "a", input)
+            a.identifier.addInput(extra.identifier, token: 0)
+            a.flags = flags
+            _ = (extra.value, a.value)
+            input.value = 2
+            subgraph.update(flags: flags)
+            #expect(isDirty(a) && !subgraph.isDirty(flags: flags))
+            #expect(a.value == 102)
+            #expect(!isDirty(a))
+            _ = extra.value
+            #expect(isDirty(a) && subgraph.isDirty(flags: flags))
+        }
+    }
+
+    @Test
+    func invalidatingAllValuesMakesWhatAnUpdateLeftDirtyAgain() {
+        scene { graph, subgraph, log in
+            let flags = AnyAttribute.Flags(rawValue: 1)
+            let a = canceller(log, "a", Attribute(value: 1), cancels: { $0 == 1 })
+            a.flags = flags
+            subgraph.update(flags: flags)
+            #expect(!subgraph.isDirty(flags: flags))
+            #expect(isDirty(a))
+            graph.invalidateAllValues()
+            #expect(subgraph.isDirty(flags: flags))
+        }
+    }
+
+    // GUESS: not measured.
+    @Test
+    func aCancelInASubgraphUpdateInsideARuleStaysInTheUpdate() {
+        scene { graph, _, log in
+            let flags = AnyAttribute.Flags(rawValue: 1)
+            let inner = Subgraph(graph: graph)
+            let a = inner.apply { canceller(log, "a", Attribute(value: 1), cancels: { _ in true }) }
+            a.flags = flags
+            let outer = rule(log, "outer") { step, _ in
+                inner.update(flags: flags)
+                step.store(__OAGGraphUpdateWasCancelled() ? 1 : 0)
+            }
+            #expect(outer.value == 0)
+            #expect(!isDirty(outer))
+            #expect(log.runs["a"] == 1)
+            withExtendedLifetime(inner) {}
+        }
+    }
+
+    // What an update gave up on stays so through a rule's own store, not through a set. macOS aborts on a set in a rule.
+    @Test
+    func aSubgraphUpdateRunsAgainWhatALaterRuleMadeStale() {
+        scene { _, subgraph, log in
+            let flags = AnyAttribute.Flags(rawValue: 1)
+            let input = Attribute(value: 1)
+            let ext = Attribute(value: 1)
+            let setter = rule(log, "setter") { step, _ in
+                let value = input.value
+                runOnAnotherThread { ext.value = value }
+                step.store(0)
+            }
+            let x = canceller(log, "x", input)
+            let reader = rule(log, "reader") { step, _ in
+                log.seen.append("reader \(ext.value)")
+                step.store(ext.value)
+            }
+            for attribute in [setter, x, reader] {
+                attribute.flags = flags
+                _ = attribute.value
+            }
+            input.value = 2
+            ext.value = 0
+            log.seen = []
+            subgraph.update(flags: flags)
+            #expect(log.seen == ["reader 0", "x starts false", "reader 2"])
+            #expect(!subgraph.isDirty(flags: flags))
+        }
+    }
+
+    @Test
+    func anInvalidatedExternalAttributeIsDirtyAfterACancelInAnUpdate() {
+        scene { _, subgraph, log in
+            let flags = AnyAttribute.Flags(rawValue: 1)
+            let attribute: Attribute<Int> = withUnsafePointer(to: CancellingBody(log: log, cancels: 2)) { body in
+                Attribute(body: body, value: nil, flags: .external) { CancellingBody._update }
+            }
+            attribute.flags = flags
+            #expect(attribute.value == 1)
+            attribute.invalidateValue()
+            subgraph.update(flags: flags)
+            #expect(!subgraph.isDirty(flags: flags))
+            attribute.invalidateValue()
+            #expect(subgraph.isDirty(flags: flags))
         }
     }
 }
