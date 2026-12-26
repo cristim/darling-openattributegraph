@@ -50,7 +50,13 @@ extension AnyAttribute {
 
     // FIXME: Use AttributeType instead
     public func visitBody<Body: AttributeBodyVisitor>(_ visitor: inout Body) {
-        let bodyType = info.type.advanced(by: 1).pointee.self_id.type as! _AttributeBody.Type
+        let info = info
+        // A destroyed attribute has no type record, offset and indirect ones no body type; a nil one is undefined.
+        guard Int(bitPattern: info.type) != 0,
+              unsafeBitCast(info.type.pointee.self_id, to: Int.self) != 0
+        else { fatalError("attribute has no body to visit") }
+        let id = info.type.pointee.self_id
+        let bodyType = id.type as! _AttributeBody.Type
         bodyType._visitBody(&visitor, info.body)
     }
 
