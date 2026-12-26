@@ -1023,6 +1023,12 @@ void adopt_locked(StoredAttribute *entry, OAGSubgraphRef current) {
     }
 }
 
+OAGSubgraphRef required_subgraph() {
+    const OAGSubgraphRef current = OAGSubgraphGetCurrent();
+    if (current == nullptr) OAG::precondition_failure("attempting to create attribute with no subgraph");
+    return current;
+}
+
 OAGAttribute create_offset_attribute(OAGAttribute attribute, uint64_t offset, std::optional<uint64_t> size,
                                      OAGAttribute defaultSource = OAGAttributeNil) {
     const OAGSubgraphRef current = OAGSubgraphGetCurrent();
@@ -1212,6 +1218,7 @@ OAGAttribute OAGGraphCreateOffsetAttribute2(OAGAttribute attribute, long offset,
 
 namespace {
 OAGAttribute create_indirect_attribute(OAGAttribute attribute, std::optional<uint64_t> size) {
+    required_subgraph();
     return create_offset_attribute(attribute, 0, size, attribute);
 }
 }
@@ -1686,8 +1693,9 @@ OAGAttribute create_attribute(long index, const void *body, const void *value, O
 }
 }
 
+// Cached values do not come here: theirs may be the released subgraph of the owner, which is none.
 OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * value) {
-    return create_attribute(index, body, value, OAGSubgraphGetCurrent());
+    return create_attribute(index, body, value, required_subgraph());
 }
 
 namespace {

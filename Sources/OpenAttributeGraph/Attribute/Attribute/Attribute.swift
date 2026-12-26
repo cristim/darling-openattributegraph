@@ -110,7 +110,7 @@ public struct Attribute<Value> {
         fatalError("Swift 5.9.1 Compiler issue - type mismatch of Unmanaged<OAGGraphContext> and OAGGraphContext")
         #else
         guard Subgraph.current != nil else {
-            fatalError("attempting to create attribute with no subgraph: \(Value.self)")
+            fatalError("attempting to create attribute with no subgraph: \(Body.self)")
         }
         let index = Graph.retainedTypeIndex(
             body: Body.self,

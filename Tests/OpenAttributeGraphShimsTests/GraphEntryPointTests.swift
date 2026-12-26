@@ -20,6 +20,9 @@ private struct Visitor: AttributeBodyVisitor {
     }
 }
 
+@_silgen_name("OAGGraphCreateAttribute")
+private func createAttribute(index: Int, body: UnsafeRawPointer, value: UnsafeRawPointer?) -> AnyAttribute
+
 /// A graph and an applied subgraph.
 private func scene(_ body: (Graph, Subgraph) -> Void) {
     let graph = Graph()
@@ -80,5 +83,38 @@ struct GraphEntryPointTests {
         }
         let message = String(decoding: result?.standardErrorContent ?? [], as: UTF8.self)
         #expect(message.contains("no body to visit"))
+    }
+
+    @Test
+    func anInitializerWithoutACurrentSubgraphNamesTheBodyType() async {
+        let result = await #expect(processExitsWith: .failure, observing: [\.standardErrorContent]) {
+            let graph = Graph()
+            Subgraph.current = nil
+            _ = Attribute(value: 1)
+            withExtendedLifetime(graph) {}
+        }
+        let message = String(decoding: result?.standardErrorContent ?? [], as: UTF8.self)
+        #expect(message.contains("with no subgraph: External<Int>"))
+    }
+
+    @Test
+    func creatingAnAttributeWithoutACurrentSubgraphAborts() async {
+        await #expect(processExitsWith: .failure) {
+            Subgraph.current = nil
+            // An even index is the metadata of the value type.
+            let index = unsafeBitCast(Int.self as Any.Type, to: Int.self)
+            withUnsafePointer(to: 1) { _ = createAttribute(index: index, body: $0, value: $0) }
+        }
+    }
+
+    @Test
+    func creatingAnIndirectAttributeWithoutACurrentSubgraphAborts() async {
+        await #expect(processExitsWith: .failure) {
+            scene { _, _ in
+                let source = Attribute(value: 1)
+                Subgraph.current = nil
+                _ = IndirectAttribute(source: source)
+            }
+        }
     }
 }
