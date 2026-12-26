@@ -349,6 +349,147 @@ struct SubgraphDestructionTests {
         }
         #expect(indirect.value.number == 42)
         #expect(log.destroys == 0)
+        // What waited for the read is destroyed when a later use ends.
+        sourceSubgraph.invalidate()
+        makeSubgraph().invalidate()
+        #expect(log.destroys == 1)
+    }
+
+    // What the dependency's rule invalidated is destroyed before the source is read, not while its value is handed out.
+    @Test
+    func aValueReadThroughADependencyIsNotTakenAway() {
+        let live = makeSubgraph()
+        let sourceSubgraph = makeSubgraph()
+        let other = makeSubgraph()
+        defer { withExtendedLifetime((live, sourceSubgraph, other)) {} }
+        let source = makeProbe(in: sourceSubgraph, Probe(log: Log()))
+        _ = makeProbe(in: other, Probe(log: Log(), onDestroy: { source.invalidateValue() }))
+        let indirect = live.apply { IndirectAttribute(source: source) }
+        indirect.dependency = live.apply {
+            Attribute(Reading {
+                other.invalidate()
+                return 0
+            }).identifier
+        }
+        #expect(indirect.value.number == 42)
+    }
+
+    // destroy() runs as the use of the read ends and takes the new value away.
+    @Test
+    func aValueTakenAsItsReadEndsIsEvaluatedAgain() {
+        let live = makeSubgraph()
+        let other = makeSubgraph()
+        defer { withExtendedLifetime((live, other)) {} }
+        var rule: Attribute<Int>?
+        var runs = 0
+        _ = makeProbe(in: other, Probe(log: Log(), onDestroy: { rule?.invalidateValue() }))
+        let attribute = live.apply {
+            Attribute(Reading {
+                runs += 1
+                other.invalidate()
+                return 42
+            })
+        }
+        rule = attribute
+        #expect(attribute.value == 42)
+        #expect(runs == 2)
+    }
+
+    // The dependency attaches a source destroyed without a value only while the part is being set.
+    @Test
+    func settingAPartOfASourceDestroyedWithoutAValueIsRefused() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let gone = doomed.apply { Attribute(Reading { 1 }) }
+        doomed.invalidate()
+        let indirect = live.apply { IndirectAttribute(source: Attribute(value: 1)) }
+        indirect.dependency = live.apply {
+            Attribute(Reading {
+                indirect.source = gone
+                return 0
+            }).identifier
+        }
+        #expect(!indirect.attribute.setValue(5))
+    }
+
+    // destroy() of the replaced child changes an input of the rule: the read returns, and the next one brings it in.
+    @Test
+    func anInputChangedByDestroyIsLeftForTheNextRead() {
+        let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
+        let count = live.apply { Attribute(value: 0) }
+        var child: Subgraph?
+        var runs = 0
+        var destroys = 0
+        let rule = live.apply {
+            Attribute(Reading {
+                runs += 1
+                // Bounded, so that a failure does not hang.
+                if runs < 5 {
+                    child?.invalidate()
+                    let next = makeSubgraph()
+                    child = next
+                    next.apply {
+                        _ = Attribute(Probe(log: Log(), onDestroy: {
+                            destroys += 1
+                            count.value = destroys
+                        }))
+                    }
+                }
+                return count.value
+            })
+        }
+        #expect(rule.value == 0)
+        count.value = 10
+        #expect(rule.value == 10)
+        #expect(runs == 2)
+        #expect(rule.value == 1)
+        #expect(runs == 3)
+    }
+
+    @Test
+    func prefetchingWhatCannotBeReadDoesNothing() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let gone = doomed.apply { Attribute(Reading { 1 }) }
+        doomed.invalidate()
+        gone.prefetchValue()
+
+        var runs = 0
+        let source = live.apply { Attribute(value: 1) }
+        let rule = live.apply {
+            Attribute(Reading {
+                runs += 1
+                return source.value
+            })
+        }
+        rule.prefetchValue()
+        #expect(runs == 1)
+        source.value = 2
+        rule.prefetchValue()
+        #expect(runs == 2)
+    }
+
+    @Test
+    func destructionThatCascadesIntoTheHandlersGraphGoesThroughIt() {
+        let handled = makeSubgraph()
+        let otherGraph = Graph()
+        let unhandled = Subgraph(graph: otherGraph)
+        defer { withExtendedLifetime((handled, unhandled)) {} }
+        var inHandler = false
+        var destroyedInHandler: [Bool] = []
+        _ = makeProbe(in: handled, Probe(log: Log(), onDestroy: { destroyedInHandler.append(inHandler) }))
+        _ = makeProbe(in: unhandled, Probe(log: Log(), onDestroy: { handled.invalidate() }))
+        graph.withMainThreadHandler({ run in
+            inHandler = true
+            run()
+            inHandler = false
+        }) {
+            unhandled.invalidate()
+        }
+        #expect(destroyedInHandler == [true])
     }
 
     @Test
@@ -1313,34 +1454,14 @@ struct SubgraphDestructionTests {
         #expect(log.destroys == 1)
     }
 
-    @Test
-    func anInPlaceDestructionDoesNotEnterTheHandler() {
-        let otherGraph = Graph()
-        let doomed = makeSubgraph()
-        let other = Subgraph(graph: otherGraph)
-        let log = Log()
-        _ = makeProbe(in: doomed, Probe(log: log))
-        _ = makeProbe(in: other, Probe(log: Log(), onDestroy: { doomed.invalidate() }))
-        var entered = 0
-        withExtendedLifetime(otherGraph) {
-            graph.withMainThreadHandler({ run in
-                entered += 1
-                run()
-            }) {
-                other.invalidate()
-            }
-        }
-        #expect(entered == 0)
-        #expect(log.destroys == 1)
-    }
-
+    // Never evaluated, so there is no value a strong read of it could give.
     @Test
     func aDestroyedDependencyIsSkipped() {
         let live = makeSubgraph()
         let doomed = makeSubgraph()
         defer { withExtendedLifetime((live, doomed)) {} }
         let indirect = live.apply { IndirectAttribute(source: Attribute(value: 7)) }
-        indirect.dependency = doomed.apply { Attribute(value: 0).identifier }
+        indirect.dependency = doomed.apply { Attribute(Reading { 0 }).identifier }
         doomed.invalidate()
         #expect(indirect.value == 7)
     }
