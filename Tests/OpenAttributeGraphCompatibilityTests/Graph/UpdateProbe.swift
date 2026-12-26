@@ -61,226 +61,79 @@ private func counts(_ graph: Graph) -> String {
 @Suite(.enabled(if: compatibilityTestEnabled), .serialized)
 struct UpdateProbe {
     @Test
-    func g_equalRule() {
+    func g_ruleOwner0() {
         let graph = Graph()
         let sub = Subgraph(graph: graph)
         let log = Log()
         let source = make(sub, 1)
-        let owner = make(sub, 0)
         func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        _ = rule().cachedValue(owner: owner.identifier)
-        probe("equalRule", "\(rule().cachedValue(owner: owner.identifier)) runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_otherOwnerSameSubgraph() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        let other = make(sub, 0)
-        _ = rule().cachedValue(owner: owner.identifier)
-        probe("otherOwner", "\(rule().cachedValue(owner: other.identifier)) runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_sameHashUnequal() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        _ = rule().cachedValue(owner: owner.identifier)
-        probe("sameHashUnequal", "\(rule(1).cachedValue(owner: owner.identifier)) runs=\(log.runs) \(counts(graph))")
-        probe("sameHashUnequal.first", "\(rule().cachedValue(owner: owner.identifier)) runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_otherTypeSameHash() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        _ = rule().cachedValue(owner: owner.identifier)
-        probe("otherType", "\(Parity(source: source, log: log).cachedValue(owner: owner.identifier)) runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_childOwner() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        let child = Subgraph(graph: graph)
-        let childOwner = make(child, 0)
-        _ = rule().cachedValue(owner: owner.identifier)
-        probe("childOwner", "\(rule().cachedValue(owner: childOwner.identifier)) runs=\(log.runs) \(counts(graph))")
-        child.invalidate()
-        probe("childOwner.invalidated", "\(String(describing: rule().cachedValueIfExists(owner: owner.identifier))) runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_missingNoCache() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        probe("missingNoCache", "start")
-        probe("missingNoCache", "\(String(describing: rule().cachedValueIfExists(owner: owner.identifier))) runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_missingKey() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        _ = rule().cachedValue(owner: owner.identifier)
-        probe("missingKey", "start")
-        probe("missingKey", "\(String(describing: rule(1).cachedValueIfExists(owner: owner.identifier))) runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_missingInChild() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        let child = Subgraph(graph: graph)
-        let childOwner = make(child, 0)
-        _ = rule().cachedValue(owner: owner.identifier)
-        probe("missingInChild", "start")
-        probe("missingInChild", "\(String(describing: rule().cachedValueIfExists(owner: childOwner.identifier))) runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_missingNoCacheCurrent() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        sub.apply {
-            probe("missingCurrent", "start")
-            probe("missingCurrent", "\(String(describing: rule().cachedValueIfExists(owner: nil))) runs=\(log.runs) \(counts(graph))")
-        }
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_ownerInOtherSubgraphOfRule() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        let child = Subgraph(graph: graph)
-        let childOwner = make(child, 0)
+        let ownerRule = make(sub, rule: { 7 })
+        // the owner was never evaluated
         let reader = make(sub, rule: {
             log.outer += 1
+            return rule().cachedValue(owner: ownerRule.identifier)
+        })
+        probe("ruleOwner0.first", "\(reader.value) runs=\(log.runs) outer=\(log.outer)")
+        source.value = 5
+        probe("ruleOwner0.changed", "reader=\(reader.valueState.rawValue) owner=\(ownerRule.valueState.rawValue)")
+        probe("ruleOwner0.second", "\(reader.value) runs=\(log.runs) outer=\(log.outer)")
+        withExtendedLifetime(graph) {}
+    }
+
+    @Test
+    func g_ruleOwner1() {
+        let graph = Graph()
+        let sub = Subgraph(graph: graph)
+        let log = Log()
+        let source = make(sub, 1)
+        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
+        let ownerRule = make(sub, rule: { 7 })
+        _ = ownerRule.value
+        let reader = make(sub, rule: {
+            log.outer += 1
+            return rule().cachedValue(owner: ownerRule.identifier)
+        })
+        probe("ruleOwner1.first", "\(reader.value) runs=\(log.runs) outer=\(log.outer)")
+        source.value = 5
+        probe("ruleOwner1.changed", "reader=\(reader.valueState.rawValue) owner=\(ownerRule.valueState.rawValue)")
+        probe("ruleOwner1.second", "\(reader.value) runs=\(log.runs) outer=\(log.outer)")
+        withExtendedLifetime(graph) {}
+    }
+
+    @Test
+    func g_selfOwner() {
+        let graph = Graph()
+        let sub = Subgraph(graph: graph)
+        let log = Log()
+        let source = make(sub, 1)
+        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
+        let reader = make(sub, rule: {
+            log.outer += 1
+            return rule().cachedValue(owner: AnyAttribute.current!)
+        })
+        probe("selfOwner.first", "\(reader.value) runs=\(log.runs) outer=\(log.outer)")
+        source.value = 5
+        probe("selfOwner.changed", "reader=\(reader.valueState.rawValue)")
+        probe("selfOwner.second", "\(reader.value) runs=\(log.runs) outer=\(log.outer)")
+        withExtendedLifetime(graph) {}
+    }
+
+    @Test
+    func g_ownerInvalidatedInRule() {
+        let graph = Graph()
+        let sub = Subgraph(graph: graph)
+        let log = Log()
+        let source = make(sub, 1)
+        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
+        let child = Subgraph(graph: graph)
+        let childOwner = make(child, 0)
+        _ = rule().cachedValue(owner: childOwner.identifier)
+        let reader = make(sub, rule: {
+            child.invalidate()
+            probe("ownerInvalidated", "start")
             return rule().cachedValue(owner: childOwner.identifier)
         })
-        probe("ownerOther.read", "\(reader.value) runs=\(log.runs) \(counts(graph))")
-        sub.invalidate()
-        probe("ownerOther.readerGone", "\("-") runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_ownerSubgraphGoneUnderReader() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        let child = Subgraph(graph: graph)
-        let childOwner = make(child, 0)
-        let reader = make(sub, rule: {
-            log.outer += 1
-            return childOwner.identifier.rawValue == 0 || log.outer > 1 ? -1 : rule().cachedValue(owner: childOwner.identifier)
-        })
-        probe("ownerGoneReader.read", "\(reader.value) runs=\(log.runs) \(counts(graph))")
-        child.invalidate()
-        probe("ownerGoneReader.state", "\(reader.valueState.rawValue) runs=\(log.runs) \(counts(graph))")
-        probe("ownerGoneReader.again", "\(reader.value) runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_invalidateAll() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        _ = rule().cachedValue(owner: owner.identifier)
-        graph.invalidateAllValues()
-        probe("invalidateAll.after", "\(rule().cachedValue(owner: owner.identifier)) runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_optionNested0() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        let reader = make(sub, rule: {
-            log.outer += 1
-            return rule().cachedValue(options: .init(rawValue: 0), owner: owner.identifier)
-        })
-        probe("nested0.first", "\(reader.value) runs=\(log.runs) \(counts(graph))")
-        source.value = 5
-        probe("nested0.second", "\(reader.value) runs=\(log.runs) \(counts(graph))")
-        source.value = 6
-        probe("nested0.third", "\(reader.value) runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_optionNested1() {
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        let owner = make(sub, 0)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        let reader = make(sub, rule: {
-            log.outer += 1
-            return rule().cachedValue(options: .init(rawValue: 1), owner: owner.identifier)
-        })
-        probe("nested1.first", "\(reader.value) runs=\(log.runs) \(counts(graph))")
-        source.value = 5
-        probe("nested1.second", "\(reader.value) runs=\(log.runs) \(counts(graph))")
-        source.value = 6
-        probe("nested1.third", "\(reader.value) runs=\(log.runs) \(counts(graph))")
+        probe("ownerInvalidated", "\(reader.value) runs=\(log.runs) \(counts(graph))")
         withExtendedLifetime(graph) {}
     }
 }
