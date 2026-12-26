@@ -15,6 +15,7 @@
 #include <dispatch/dispatch.h>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Implemented with the attributes (OAGAttribute.cpp).
@@ -29,7 +30,8 @@ extern "C" void swift_release(void *object);
 
 namespace {
 // The tree of subgraphs. A parent does not own its children: it only lists the ones that were added to it (they are
-// kept alive by whoever created them, and leave the lists when they are invalidated or released).
+// kept alive by whoever created them, and leave the lists when they are invalidated or released). As on Apple platforms
+// it may have cycles, so every walk visits a subgraph once.
 struct SubgraphLinks {
     std::vector<OAGSubgraphRef> children;
     std::vector<OAGSubgraphRef> parents;
@@ -85,8 +87,11 @@ void unlink_parent_locked(OAGSubgraphRef parent, OAGSubgraphRef child) {
         auto &tags = parentIt->second.childTags;
         for (size_t index = 0; index < children.size(); ++index) {
             if (children[index] == child) {
-                children.erase(children.begin() + index);
-                tags.erase(tags.begin() + index);
+                // As measured: the last child takes the place of the one that leaves.
+                children[index] = children.back();
+                tags[index] = tags.back();
+                children.pop_back();
+                tags.pop_back();
                 break;
             }
         }
@@ -102,10 +107,11 @@ void unlink_parent_locked(OAGSubgraphRef parent, OAGSubgraphRef child) {
 std::vector<OAGSubgraphRef> subtree_locked(OAGSubgraphRef root) {
     std::vector<OAGSubgraphRef> result;
     std::vector<OAGSubgraphRef> pending{root};
+    std::unordered_set<OAGSubgraphRef> visited;
     while (!pending.empty()) {
         OAGSubgraphRef subgraph = pending.back();
         pending.pop_back();
-        if (std::find(result.begin(), result.end(), subgraph) != result.end()) continue;
+        if (!visited.insert(subgraph).second) continue;
         auto it = links.find(subgraph);
         if (it != links.end() && it->second.invalid) continue;
         result.push_back(subgraph);
@@ -333,18 +339,19 @@ void OAGSubgraphAddChild(OAGSubgraphRef parent, OAGSubgraphRef child) {
 }
 
 void OAGSubgraphAddChild2(OAGSubgraphRef parent, OAGSubgraphRef child, uint8_t tag) {
-    if (parent == nullptr || child == nullptr || parent == child) {
+    if (parent == nullptr || child == nullptr) {
         return;
     }
     pthread_mutex_lock(&linksLock);
     auto parentIt = links.find(parent);
     auto childIt = links.find(child);
     if (parentIt != links.end() && childIt != links.end() && !parentIt->second.invalid && !childIt->second.invalid) {
-        auto &children = parentIt->second.children;
-        if (std::find(children.begin(), children.end(), child) == children.end()) {
-            children.push_back(child);
+        // The child's parents are searched: they are few, the children of a parent may be many.
+        auto &parents = childIt->second.parents;
+        if (std::find(parents.begin(), parents.end(), parent) == parents.end()) {
+            parentIt->second.children.push_back(child);
             parentIt->second.childTags.push_back(tag);
-            childIt->second.parents.push_back(parent);
+            parents.push_back(parent);
         }
     }
     pthread_mutex_unlock(&linksLock);
