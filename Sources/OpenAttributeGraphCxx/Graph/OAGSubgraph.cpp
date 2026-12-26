@@ -22,6 +22,7 @@ std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraph
 void OAGAttributesInvalidateSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs);
 void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph);
 OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph);
+
 extern "C" void *swift_retain(void *object);
 extern "C" void swift_release(void *object);
 
@@ -158,10 +159,11 @@ CFRuntimeClass &subgraph_type_id() {
     static auto dealloc = [](const void* ptr) {
         OAGSubgraphRef storage = (OAGSubgraphRef)ptr;
         invalidate_subtree(storage);
+        // Attributes still waiting to be destroyed must not keep a pointer to it.
+        OAGAttributesForgetSubgraph(storage);
         pthread_mutex_lock(&linksLock);
         links.erase(storage);
         pthread_mutex_unlock(&linksLock);
-        OAGAttributesForgetSubgraph(storage);
         auto subgraph = storage->subgraph;
         if (subgraph == nullptr) {
             return;
@@ -206,14 +208,22 @@ void OAGSubgraphsForgetGraph(OAGUniqueID contextID) {
     pthread_mutex_unlock(&linksLock);
 }
 
-// The graph ref of the subgraph, or null once that is released. Takes linksLock, which may be done with
-// attributeLock held and never the other way round.
+// The graph ref of the subgraph, or null once that is released. Takes linksLock like OAGSubgraphIsInvalidated.
 OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph) {
     pthread_mutex_lock(&linksLock);
     const auto it = links.find(subgraph);
     const bool released = it == links.end() || it->second.graphReleased;
     pthread_mutex_unlock(&linksLock);
     return released ? nullptr : OAGGraphContextGetGraph(subgraph->subgraph->get_context());
+}
+
+// Takes linksLock, which may be done with attributeLock held and never the other way round.
+bool OAGSubgraphIsInvalidated(OAGSubgraphRef subgraph) {
+    pthread_mutex_lock(&linksLock);
+    auto it = links.find(subgraph);
+    const bool invalid = it != links.end() && it->second.invalid;
+    pthread_mutex_unlock(&linksLock);
+    return invalid;
 }
 
 CFTypeID OAGSubgraphGetTypeID() {
