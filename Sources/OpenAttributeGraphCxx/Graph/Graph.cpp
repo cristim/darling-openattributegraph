@@ -10,9 +10,9 @@
 
 pthread_key_t OAG::Graph::_current_update_key;
 
-OAG::Graph::Graph() OAG_NOEXCEPT {
-    // TODO
-
+// Both keys, on first use: an update or a lookup of the current subgraph can come before the first graph, and a key
+// that was not created is key 0, which belongs to someone else.
+void OAG::Graph::make_keys() OAG_NOEXCEPT {
     // libdispatch is not supported on WASI
     // Tracked via https://github.com/swiftwasm/swift/issues/5565
     #if !OAG_TARGET_OS_WASI
@@ -22,7 +22,10 @@ OAG::Graph::Graph() OAG_NOEXCEPT {
         OAG::Subgraph::make_current_subgraph_key();
     });
     #endif
+}
 
+OAG::Graph::Graph() OAG_NOEXCEPT {
+    make_keys();
     // TODO
 }
 
