@@ -16,6 +16,10 @@ private func makeRecordedSubgraph() -> (Graph, Subgraph) {
     return (graph, Subgraph(graph: graph))
 }
 
+private func flags(_ elements: some Sequence<TreeElement>) -> [UInt32] {
+    elements.map(\.flags)
+}
+
 @Suite(.enabled(if: attributeGraphVendor == .oag))
 struct TreeElementTests {
     @Test
@@ -130,10 +134,71 @@ struct TreeElementTests {
                     #expect(subgraph.treeRoot?.flags == 6)
                     #expect(subgraph.treeRoot?.parent?.flags == 5)
                     Subgraph.endTreeElement(value: value)
+                    #expect(flags(subgraph.treeRoot!.children) == [6])
                 }
                 #expect(subgraph.treeRoot?.flags == 5)
             }
             #expect(subgraph.treeRoot == nil)
+            withExtendedLifetime((graph, subgraph)) {}
+        }
+    }
+
+    // The record of a released subgraph stays while the deferral lasts, and its address is free for another one.
+    @Test
+    func aSubgraphAtAReusedAddressStartsItsOwnTree() async {
+        await #expect(processExitsWith: .success) {
+            Subgraph.setShouldRecordTree()
+            let graph = Graph()
+            var released: Subgraph? = Subgraph(graph: graph)
+            let element = released!.apply {
+                Subgraph.beginTreeElement(value: Attribute(value: 1), flags: 5)
+                return released!.treeRoot!
+            }
+            var made: [Subgraph] = []
+            graph.withoutSubgraphInvalidation {
+                released = nil
+                #expect(element.flags == 5)
+                // Enough for the allocator to hand out the released address again; only then can this fail.
+                made = (0 ..< 1000).map { _ in Subgraph(graph: graph) }
+                #expect(made.allSatisfy { $0.treeRoot?.parent == nil && $0.treeRoot?.flags == 0 })
+            }
+            #expect(element.flags == 0)
+            #expect(made.allSatisfy { $0.treeRoot != nil })
+            withExtendedLifetime(graph) {}
+        }
+    }
+
+    @Test
+    func childrenAreListedNewestFirst() async {
+        await #expect(processExitsWith: .success) {
+            let (graph, subgraph) = makeRecordedSubgraph()
+            subgraph.apply {
+                let value = Attribute(value: 1)
+                for number: UInt32 in [1, 2] {
+                    Subgraph.beginTreeElement(value: value, flags: number)
+                    Subgraph.endTreeElement(value: value)
+                }
+                let root = subgraph.treeRoot!
+                #expect(root.value == nil)
+                #expect(flags(root.children) == [2, 1])
+                #expect(flags(root.localChildren) == [2, 1])
+
+                // GUESS: also before the first step.
+                var later = root.children
+                Subgraph.beginTreeElement(value: value, flags: 3)
+                #expect(subgraph.treeRoot?.value == value.identifier)
+                #expect(later.next()?.flags == 2)
+                #expect(later.next()?.flags == 1)
+                #expect(later.next() == nil)
+                #expect(flags(root.children) == [3, 2, 1])
+                Subgraph.endTreeElement(value: value)
+
+                // An iterator of a destroyed record lists nothing.
+                let kept = root.children
+                subgraph.invalidate()
+                #expect(flags(kept) == [])
+                #expect(flags(root.children) == [])
+            }
             withExtendedLifetime((graph, subgraph)) {}
         }
     }

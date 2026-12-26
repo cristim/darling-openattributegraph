@@ -4,6 +4,8 @@
 
 #include "OAGTree.hpp"
 #include <OpenAttributeGraph/OAGAttribute.h>
+#include <algorithm>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -14,6 +16,8 @@ struct Element {
     OAGAttribute value;
     OAGTypeID type;
     uint32_t flags;
+    // In listing order from the last key down (see child_key).
+    std::map<uint64_t, uintptr_t> children;
 };
 
 struct Tree {
@@ -30,17 +34,27 @@ std::unordered_map<uintptr_t, Element> elements;
 uint64_t lastRecord = 0;
 uintptr_t lastID = 0;
 
+// The one place that decides the order of the children: a higher key is listed first.
+constexpr uint64_t kOwnChild = uint64_t(1) << 63;
+uint64_t child_key(uintptr_t id) { return kOwnChild | id; }
+
 // Called with treeLock held, as are the other `_locked` ones.
 Tree *find_tree_locked(OAGSubgraphRef subgraph) {
     const auto record = records.find(subgraph);
     return record != records.end() ? &trees.at(record->second) : nullptr;
 }
 
-// An empty element for a handle whose record is gone.
-Element read_element(OAGTreeElement element) {
-    const std::lock_guard<std::mutex> lock(treeLock);
+Element *find_element_locked(OAGTreeElement element) {
     const auto it = elements.find(reinterpret_cast<uintptr_t>(element));
-    return it != elements.end() ? it->second : Element{0, OAGAttributeNil, nullptr, 0};
+    return it != elements.end() ? &it->second : nullptr;
+}
+
+// `read` of the element, or `none` for a handle whose record is gone.
+template <typename T, typename Read>
+T read_element(OAGTreeElement element, T none, Read read) {
+    const std::lock_guard<std::mutex> lock(treeLock);
+    const Element *found = find_element_locked(element);
+    return found != nullptr ? read(*found) : none;
 }
 
 OAGTreeElement handle(uintptr_t id) {
@@ -58,7 +72,8 @@ void OAGTreeBeginElement(OAGSubgraphRef subgraph, bool mayCreate, OAGAttribute v
         tree->subgraph = subgraph;
     }
     const uintptr_t id = ++lastID;
-    elements.emplace(id, Element{tree->current, value, type, flags});
+    elements.emplace(id, Element{tree->current, value, type, flags, {}});
+    if (tree->current != 0) elements.at(tree->current).children.emplace(child_key(id), id);
     tree->elements.push_back(id);
     tree->current = id;
 }
@@ -100,17 +115,41 @@ void OAGTreeDetach(OAGSubgraphRef subgraph) {
 }
 
 OAGAttribute OAGTreeElementGetValue(OAGTreeElement element) {
-    return read_element(element).value;
+    return read_element(element, OAGAttributeNil, [](const Element &found) { return found.value; });
 }
 
 OAGTypeID OAGTreeElementGetType(OAGTreeElement element) {
-    return read_element(element).type;
+    return read_element(element, OAGTypeID(nullptr), [](const Element &found) { return found.type; });
 }
 
 uint32_t OAGTreeElementGetFlags(OAGTreeElement element) {
-    return read_element(element).flags;
+    return read_element(element, uint32_t(0), [](const Element &found) { return found.flags; });
 }
 
 OAGTreeElement OAGTreeElementGetParent(OAGTreeElement element) {
-    return handle(read_element(element).parent);
+    return read_element(element, OAGTreeElement(nullptr), [](const Element &found) { return handle(found.parent); });
+}
+
+OAGTreeElementChildIterator OAGTreeElementMakeChildIterator(OAGTreeElement element) {
+    const std::lock_guard<std::mutex> lock(treeLock);
+    const Element *found = find_element_locked(element);
+    if (found == nullptr) return {element, 0, 0};
+    // Above the own children there are now, so that later ones are left out.
+    const uint64_t newest = found->children.empty() ? 0 : found->children.rbegin()->first;
+    return {element, std::max(kOwnChild, newest + 1), 0};
+}
+
+OAGTreeElement OAGTreeElementGetNextChild(OAGTreeElementChildIterator *iterator) {
+    const std::lock_guard<std::mutex> lock(treeLock);
+    const Element *element = find_element_locked(iterator->element);
+    if (element == nullptr) return nullptr;
+    auto child = element->children.lower_bound(iterator->last);
+    if (child == element->children.begin()) return nullptr;
+    --child;
+    iterator->last = child->first;
+    return handle(child->second);
+}
+
+OAGTreeElement OAGTreeElementGetNextChild2(OAGTreeElementChildIterator *iterator) {
+    return OAGTreeElementGetNextChild(iterator);
 }
