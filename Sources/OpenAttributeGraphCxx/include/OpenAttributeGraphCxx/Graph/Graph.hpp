@@ -31,6 +31,9 @@ struct DestructionQueue {
     // One thread is destroying, or has passed it to a main thread handler.
     bool destroying = false;
     bool handingOver = false;
+    // Records of subgraph trees that go with the attributes, and the graph whose deferral keeps them.
+    std::vector<uint64_t> trees;
+    const class Graph * _Nullable graph = nullptr;
 };
 
 class Graph final {

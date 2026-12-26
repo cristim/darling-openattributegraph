@@ -6,6 +6,7 @@
 #include <OpenAttributeGraph/OAGComparison.h>
 #include <OpenAttributeGraph/OAGSubgraph.h>
 #include "AttributeUse.hpp"
+#include "../Graph/OAGTree.hpp"
 #include <OpenAttributeGraphCxx/Attribute/AttributeID.hpp>
 #include <OpenAttributeGraphCxx/Graph/Graph.hpp>
 #include <OpenAttributeGraphCxx/Misc/assert.hpp>
@@ -805,7 +806,12 @@ void destroy_round_locked(const std::vector<OAG::DestructionQueue *> &round) {
         }
         return;
     }
-    for (auto *queue : round) queue->pending = false;
+    for (auto *queue : round) {
+        queue->pending = false;
+        if (queue->trees.empty() || queue->graph->deferringSubgraphInvalidation) continue;
+        for (uint64_t record : queue->trees) OAGTreeForget(record);
+        queue->trees.clear();
+    }
     // An indirect attribute that outlives its source reads its original one again, as a detached one does, unless
     // that one reads through it by now: then it stays on the destroyed source.
     for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
@@ -1077,6 +1083,15 @@ namespace {
 void destroy_values(const void *values) {
     for (auto &value : *static_cast<std::vector<TakenValue> *>(const_cast<void *>(values))) value.destroy();
 }
+}
+
+// For a subgraph of the graph that was invalidated, inside a use that holds the graph.
+void OAGAttributesForgetTree(OAG::Graph *graph, uint64_t record) {
+    pthread_mutex_lock(&attributeLock);
+    graph->destruction.graph = graph;
+    graph->destruction.trees.push_back(record);
+    graph->destruction.pending = true;
+    pthread_mutex_unlock(&attributeLock);
 }
 
 // Called while the graph is being invalidated or released. Frees what is kept for it, the values through its main thread

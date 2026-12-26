@@ -30,14 +30,6 @@ _isInvalid(false) {
     // TODO
 }
 
-void OAG::Subgraph::begin_tree(OAG::AttributeID id, OAG::swift::metadata const* type, unsigned int flags) const OAG_NOEXCEPT {
-    // TODO
-}
-
 void OAG::Subgraph::add_tree_value(OAG::AttributeID id, OAG::swift::metadata const *type, const char* key, uint32_t flags) const OAG_NOEXCEPT {
-    // TODO
-}
-
-void OAG::Subgraph::end_tree(OAG::AttributeID id) const OAG_NOEXCEPT {
     // TODO
 }

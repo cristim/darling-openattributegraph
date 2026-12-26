@@ -10,10 +10,12 @@
 #include <OpenAttributeGraphCxx/Misc/assert.hpp>
 #include <OpenAttributeGraphCxx/Misc/env.hpp>
 #include "../Attribute/AttributeUse.hpp"
+#include "OAGTree.hpp"
 #include <optional>
 #include <pthread.h>
 #include <dispatch/dispatch.h>
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -23,6 +25,7 @@ std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraph
                                                    bool onlyDirty);
 void OAGAttributesInvalidateSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs);
 void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph);
+void OAGAttributesForgetTree(OAG::Graph *graph, uint64_t record);
 OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph, OAG::Graph **data);
 
 extern "C" void *swift_retain(void *object);
@@ -133,6 +136,7 @@ void invalidate_subtrees(Roots roots_locked) {
     std::vector<OAGSubgraphRef> doomed;
     std::vector<OAGObserverID> due;
     std::vector<OAG::Graph *> used;
+    std::vector<std::pair<OAG::Graph *, uint64_t>> records;
     pthread_mutex_lock(&linksLock);
     std::vector<OAGSubgraphRef> pending = roots_locked();
     while (!pending.empty()) {
@@ -143,6 +147,7 @@ void invalidate_subtrees(Roots roots_locked) {
         it->second.invalid = true;
         if (it->second.graph != nullptr) --it->second.graph->subgraphs;
         used.push_back(it->second.graph);
+        if (const uint64_t record = OAGTreeGetRecord(subgraph)) records.emplace_back(it->second.graph, record);
         doomed.push_back(subgraph);
         for (OAGSubgraphRef child : it->second.children) pending.push_back(child);
     }
@@ -157,6 +162,8 @@ void invalidate_subtrees(Roots roots_locked) {
     pthread_mutex_unlock(&linksLock);
     for (OAG::Graph *graph : used) OAGAttributesUseGraph(graph);
     OAGAttributesInvalidateSubgraphs(doomed);
+    // Their trees are read until the attributes are destroyed.
+    for (const auto &[graph, record] : records) OAGAttributesForgetTree(graph, record);
     for (OAGSubgraphRef subgraph : doomed) {
         if (subgraph->subgraph != nullptr) subgraph->subgraph->setInvalid(true);
     }
@@ -186,6 +193,7 @@ CFRuntimeClass &subgraph_type_id() {
         pthread_mutex_lock(&linksLock);
         links.erase(storage);
         pthread_mutex_unlock(&linksLock);
+        OAGTreeDetach(storage);
         auto subgraph = storage->subgraph;
         if (subgraph == nullptr) {
             return;
@@ -273,11 +281,13 @@ OAGSubgraphRef OAGSubgraphCreate2(OAGGraphRef cf_graph, OAGAttribute attribute) 
         OAG::precondition_failure("memory allocation failure.");
     }
     cf_subgrah->subgraph = new OAG::Subgraph((OAG::SubgraphObject *)cf_subgrah, context, attribute);
+    const bool recording = OAGSubgraphShouldRecordTree();
     pthread_mutex_lock(&linksLock);
     links[cf_subgrah].graph = &context.get_graph();
     links[cf_subgrah].contextID = context.get_id();
     ++context.get_graph().subgraphs;
     ++context.get_graph().createdSubgraphs;
+    if (recording) OAGTreeBeginElement(cf_subgrah, true, OAGAttributeNil, nullptr, 0);
     pthread_mutex_unlock(&linksLock);
     return cf_subgrah;
 }
@@ -527,7 +537,7 @@ void OAGSubgraphRemoveObserver(OAGSubgraphRef cf_subgraph, OAGObserverID observe
 }
 
 #if !OAG_TARGET_OS_WASI
-static bool should_record_tree;
+static std::atomic<bool> should_record_tree;
 static dispatch_once_t should_record_tree_once;
 
 void init_should_record_tree(void * _Nullable context) {
@@ -552,10 +562,13 @@ void OAGSubgraphSetShouldRecordTree() {
 }
 
 void OAGSubgraphBeginTreeElement(OAGAttribute attribute, OAGTypeID type, uint32_t flags) {
-    OAG::Subgraph * subgraph = OAG::Subgraph::get_current();
-    if (subgraph) {
-        subgraph->begin_tree(attribute, reinterpret_cast<OAG::swift::metadata const*>(type), flags);
-    }
+    const OAGSubgraphRef subgraph = OAGSubgraphGetCurrent();
+    if (subgraph == nullptr) return;
+    // Under linksLock: an invalidation finds the tree made here, or has marked the subgraph, which then gets none.
+    pthread_mutex_lock(&linksLock);
+    const auto it = links.find(subgraph);
+    OAGTreeBeginElement(subgraph, it != links.end() && !it->second.invalid, attribute, type, flags);
+    pthread_mutex_unlock(&linksLock);
 }
 
 void OAGSubgraphAddTreeValue(OAGAttribute attribute, OAGTypeID type, const char * key, uint32_t flags) {
@@ -566,8 +579,9 @@ void OAGSubgraphAddTreeValue(OAGAttribute attribute, OAGTypeID type, const char 
 }
 
 void OAGSubgraphEndTreeElement(OAGAttribute attribute) {
-    OAG::Subgraph * subgraph = OAG::Subgraph::get_current();
-    if (subgraph) {
-        subgraph->end_tree(attribute);
-    }
+    OAGTreeEndElement(OAGSubgraphGetCurrent());
+}
+
+OAGTreeElement OAGSubgraphGetTreeRoot(OAGSubgraphRef cf_subgraph) {
+    return OAGTreeGetRoot(cf_subgraph);
 }

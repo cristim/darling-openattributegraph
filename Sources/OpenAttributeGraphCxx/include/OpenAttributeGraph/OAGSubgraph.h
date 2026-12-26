@@ -9,6 +9,7 @@
 #include <OpenAttributeGraph/OAGAttributeFlags.h>
 #include <OpenAttributeGraph/OAGBase.h>
 #include <OpenAttributeGraph/OAGGraph.h>
+#include <OpenAttributeGraph/OAGTreeElement.h>
 #include <OpenAttributeGraph/OAGUniqueID.h>
 #include <OpenAttributeGraph/Private/CFRuntime.h>
 
@@ -136,6 +137,8 @@ OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 void OAGSubgraphSetShouldRecordTree(void) OAG_SWIFT_NAME(OAGSubgraphRef.setShouldRecordTree());
 
+// Begin and end work on the tree of the current subgraph, and do nothing without one. They do not look at
+// OAGSubgraphShouldRecordTree, which decides whether a new subgraph starts with an element. End ignores its attribute.
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 void OAGSubgraphBeginTreeElement(OAGAttribute attribute, OAGTypeID type, uint32_t flags);
@@ -147,6 +150,12 @@ void OAGSubgraphAddTreeValue(OAGAttribute attribute, OAGTypeID type, const char 
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 void OAGSubgraphEndTreeElement(OAGAttribute attribute);
+
+// The current element of the subgraph, so one that is begun and not ended yet. Null without one, and once the
+// subgraph is destroyed.
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+_Nullable OAGTreeElement OAGSubgraphGetTreeRoot(OAGSubgraphRef cf_subgraph) OAG_SWIFT_NAME(getter:OAGSubgraphRef.treeRoot(self:));
 
 OAG_EXTERN_C_END
 
