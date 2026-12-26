@@ -6,6 +6,7 @@
 #define AttributeSnapshot_hpp
 
 #include <OpenAttributeGraph/OAGAttribute.h>
+#include <string>
 #include <vector>
 
 // Plain data taken under the attribute lock: type names and objects are made after it is released.
@@ -79,6 +80,11 @@ struct GraphSnapshot {
 class Graph;
 // Invalidated attributes are left out. Values are copied only with `values`.
 GraphSnapshot snapshot_graph(const Graph &graph, bool values);
+
+// The default of "truncation-limit".
+constexpr size_t kTruncationLimit = 1024;
+// The "graph/dot" text. It runs Swift code, so no lock may be held.
+std::string dot_description(const GraphSnapshot &snapshot, size_t limit);
 } /* OAG */
 
 #endif /* AttributeSnapshot_hpp */
