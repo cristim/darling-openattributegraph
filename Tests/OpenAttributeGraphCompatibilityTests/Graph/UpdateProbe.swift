@@ -305,7 +305,7 @@ private func mixed(_ question: String, _ body: (Graph) -> Void) {
         let pair = Attribute(value: ProbePair(first: 11, second: 22))
         let offset = pair[keyPath: \ProbePair.second]
         let indirect = IndirectAttribute(source: input)
-        let user = rule("user") { _ in offset.value + indirect.attribute.value }
+        let user = rule("user") { _ in offset.value + indirect.wrappedValue }
         addInput(user.identifier, other.identifier)
         _ = user.value
         ids(question, [
@@ -605,7 +605,7 @@ struct UpdateProbe {
             let explicit = Attribute(value: 4)
             var me: AnyAttribute?
             let a = rule("a") { n in
-                let v = offset.value + indirect.attribute.value
+                let v = offset.value + indirect.wrappedValue
                 me = AnyAttribute.current
                 frames("d27", "run\(n)", [0])
                 return v
