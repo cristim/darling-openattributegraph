@@ -10,6 +10,79 @@ private struct SeedRule: Rule {
     var value: Int { seed }
 }
 
+/// Never stores a value.
+private struct Silent: StatefulRule {
+    typealias Value = Int
+
+    let runs: Runs
+
+    mutating func updateValue() { runs.seen.append([]) }
+}
+
+private struct SelfMutating: StatefulRule {
+    typealias Value = Int
+
+    var mark = 0
+    let source: Attribute<Int>
+    let runs: Runs
+
+    mutating func updateValue() {
+        value = source.value
+        AnyAttribute.current!.mutateBody(as: SelfMutating.self, invalidating: true) { $0.mark += 1 }
+        runs.seen.append([AnyAttribute.current!.valueState.contains(.selfModified)])
+    }
+}
+
+/// Follows `source`, and calls `body` with what it read.
+private struct Calling: Rule {
+    let source: Attribute<Int>
+    let body: (Int) -> Void
+
+    var value: Int {
+        let read = source.value
+        body(read)
+        return read
+    }
+}
+
+/// Records whether it is marked and counts as modified, and follows `source`.
+private struct Following: StatefulRule {
+    typealias Value = Int
+
+    var mark = 0
+    let source: Attribute<Int>
+    let runs: Runs
+
+    mutating func updateValue() {
+        runs.seen.append([AnyAttribute.current!.valueState.contains(.selfModified), AnyAttribute.currentWasModified])
+        value = source.value
+    }
+}
+
+private final class Runs {
+    /// For each run: whether the body was marked as modified, and whether the rule counted as modified.
+    var seen: [[Bool]] = []
+    var cancels = false
+}
+
+private struct Marked: StatefulRule {
+    typealias Value = Int
+
+    var mark = 1
+    let runs: Runs
+
+    mutating func updateValue() {
+        runs.seen.append([AnyAttribute.current!.valueState.contains(.selfModified), AnyAttribute.currentWasModified])
+        value = mark
+        if runs.cancels { __OAGGraphCancelUpdate() }
+    }
+}
+
+private struct Doubled: Rule {
+    let source: Attribute<Int>
+    var value: Int { source.value * 2 }
+}
+
 private struct Visitor: AttributeBodyVisitor {
     var seen: [String] = []
     var seed: Int?
@@ -142,6 +215,125 @@ struct GraphEntryPointTests {
                 Subgraph.current = nil
                 _ = IndirectAttribute(source: source)
             }
+        }
+    }
+
+    @Test
+    func anInvalidatingMutationKeepsTheValueUntilTheNextRun() {
+        scene { _, _ in
+            let runs = Runs()
+            let attribute = Attribute(Marked(runs: runs))
+            let reader = Attribute(Doubled(source: attribute))
+            #expect(reader.value == 2)
+            attribute.mutateBody(as: Marked.self, invalidating: true) { $0.mark = 2 }
+            #expect(attribute.valueState.contains([.selfModified, .dirty, .valueExists]))
+            #expect(reader.value == 4)
+            #expect(runs.seen == [[false, false], [true, true]])
+            #expect(!attribute.valueState.contains(.selfModified))
+        }
+    }
+
+    // GUESS for the reader and the subgraph update: only the mark of such an attribute was measured.
+    @Test
+    func aMutationOfAnAttributeWithoutAValueStillCountsAsAChange() {
+        scene { _, subgraph in
+            let input = Attribute(Marked(runs: Runs()))
+            let reader = Attribute(SeedRule(seed: 6))
+            reader.addInput(input, token: 0)
+            #expect(reader.value == 6)
+            input.mutateBody(as: Marked.self, invalidating: true) { $0.mark = 2 }
+            #expect(reader.valueState.contains(.dirty))
+
+            let runs = Runs()
+            let flagged = AnyAttribute.Flags(rawValue: 1)
+            let silent = Attribute(Silent(runs: runs))
+            silent.flags = flagged
+            subgraph.update(flags: flagged)
+            silent.mutateBody(as: Silent.self, invalidating: true) { _ in }
+            subgraph.update(flags: flagged)
+            #expect(runs.seen.count == 2)
+        }
+    }
+
+    @Test
+    func aRunningRuleThatMutatesItsBodyDoesNotRunAgain() {
+        scene { _, _ in
+            let source = Attribute(value: 1)
+            let runs = Runs()
+            let attribute = Attribute(SelfMutating(source: source, runs: runs))
+            let reader = Attribute(Doubled(source: attribute))
+            #expect(reader.value == 2)
+            source.value = 2
+            #expect(reader.value == 4)
+            #expect(!attribute.valueState.contains(.dirty))
+            #expect(!attribute.valueState.contains(.selfModified))
+            #expect(runs.seen == [[true], [true]])
+        }
+    }
+
+    @Test
+    func anInputThatMutatesItsWaitingReaderModifiesThatRun() {
+        scene { _, _ in
+            let input = Attribute(value: 1)
+            let runs = Runs()
+            var reader: Attribute<Int>!
+            let source = Attribute(Calling(source: input) { value in
+                if value == 2 { reader.mutateBody(as: Following.self, invalidating: true) { $0.mark = 1 } }
+            })
+            reader = Attribute(Following(source: source, runs: runs))
+            #expect(reader.value == 1)
+            input.value = 2
+            #expect(reader.value == 2)
+            #expect(!reader.valueState.contains(.selfModified))
+            #expect(!reader.valueState.contains(.dirty))
+            #expect(runs.seen == [[false, false], [true, true]])
+        }
+    }
+
+    // GUESS: macOS was not measured.
+    @Test
+    func anExternalValueSetAfterAMutationIsNotMarked() {
+        scene { _, _ in
+            let attribute = Attribute(value: 1)
+            attribute.mutateBody(as: External<Int>.self, invalidating: true) { _ in }
+            #expect(attribute.valueState.contains(.selfModified))
+            _ = attribute.setValue(2)
+            #expect(!attribute.valueState.contains(.selfModified))
+        }
+    }
+
+    @Test
+    func aMutationBeforeTheFirstRunMarksItToo() {
+        scene { _, _ in
+            let runs = Runs()
+            let attribute = Attribute(Marked(runs: runs))
+            attribute.mutateBody(as: Marked.self, invalidating: true) { $0.mark = 2 }
+            #expect(attribute.valueState.contains(.selfModified))
+            #expect(attribute.value == 2)
+            #expect(runs.seen == [[true, true]])
+            #expect(!attribute.valueState.contains(.selfModified))
+            attribute.mutateBody(as: Marked.self, invalidating: false) { $0.mark = 3 }
+            #expect(!attribute.valueState.contains(.selfModified))
+            #expect(!attribute.valueState.contains(.dirty))
+        }
+    }
+
+    @Test
+    func aCancelledRunLeavesTheBodyMarkedUntilTheRuleIsCleaned() {
+        scene { _, _ in
+            let runs = Runs()
+            let attribute = Attribute(Marked(runs: runs))
+            #expect(attribute.value == 1)
+            attribute.mutateBody(as: Marked.self, invalidating: true) { $0.mark = 2 }
+            runs.cancels = true
+            #expect(attribute.value == 2)
+            #expect(attribute.valueState.contains([.selfModified, .dirty]))
+            runs.cancels = false
+            // No input changed: the rule is cleaned without running.
+            #expect(attribute.value == 2)
+            #expect(runs.seen.count == 2)
+            #expect(!attribute.valueState.contains(.selfModified))
+            #expect(!attribute.valueState.contains(.dirty))
         }
     }
 }
