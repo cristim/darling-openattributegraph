@@ -29,7 +29,18 @@ OAG::Graph::Graph() OAG_NOEXCEPT {
     // TODO
 }
 
-OAG::Graph::UpdateScope::UpdateScope() OAG_NOEXCEPT : _previous(pthread_getspecific(current_key())) {
+namespace {
+void *frame_of(void *value) {
+    return reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(value) & ~static_cast<uintptr_t>(1));
+}
+}
+
+// Without a graph too: an evaluation under a hidden update records its own inputs.
+OAG::Graph::UpdateScope::UpdateScope(Graph *graph, OAGGraphRef ref) OAG_NOEXCEPT :
+_graph(graph),
+_context(ref != nullptr ? &ref->context : nullptr),
+_previous(pthread_getspecific(current_key())) {
+    if (graph != nullptr && !graph->thread_is_updating()) ++graph->transactions;
     pthread_setspecific(current_key(), this);
 }
 
@@ -38,7 +49,8 @@ OAG::Graph::UpdateScope::~UpdateScope() OAG_NOEXCEPT {
 }
 
 bool OAG::Graph::updates_are_hidden() OAG_NOEXCEPT {
-    return (reinterpret_cast<uintptr_t>(pthread_getspecific(current_key())) & 1) != 0;
+    void *value = pthread_getspecific(current_key());
+    return value != frame_of(value);
 }
 
 const void OAG::Graph::value_mark_all() const OAG_NOEXCEPT {
@@ -58,16 +70,21 @@ void OAG::Graph::stop_profiling() OAG_NOEXCEPT {
     // TODO
 }
 
+// GUESS: hiding the updates changes what reads record, not whether the thread is updating.
 const bool OAG::Graph::thread_is_updating() const OAG_NOEXCEPT {
-    void *current = pthread_getspecific(current_key());
-    if (!current) {
-        return false;
+    for (void *value = pthread_getspecific(current_key()); value != nullptr;) {
+        auto *scope = static_cast<const UpdateScope *>(frame_of(value));
+        if (scope->_graph == this) return true;
+        value = scope->_previous;
     }
-    // TODO
     return false;
 }
 
-const bool OAG::Graph::is_context_updating(const OAG::Graph::Context&) const OAG_NOEXCEPT {
-    // TODO
+const bool OAG::Graph::is_context_updating(const OAG::Graph::Context &context) const OAG_NOEXCEPT {
+    for (void *value = pthread_getspecific(current_key()); value != nullptr;) {
+        auto *scope = static_cast<const UpdateScope *>(frame_of(value));
+        if (scope->_context == &context) return true;
+        value = scope->_previous;
+    }
     return false;
 }
