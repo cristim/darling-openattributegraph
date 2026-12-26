@@ -127,6 +127,7 @@ public:
     std::atomic<uint64_t> changes{0};
     std::atomic<uint64_t> mainThreadUpdates{0};
     std::atomic<uint64_t> needsUpdateAt{0};
+    std::atomic<uint32_t> subgraphInvalidationDeferrals{0};
 
     #if OAG_OBJC_FOUNDATION
     static CFTypeRef description(const Graph * _Nullable graph, NSDictionary* dic);

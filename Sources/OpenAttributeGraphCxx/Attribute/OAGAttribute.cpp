@@ -425,8 +425,8 @@ bool is_stale_locked(const StoredAttribute *entry) {
 }
 
 // Called with attributeLock held. A rule gives up its value and produces a new one on the next read. An external
-// attribute may have nothing to produce one, so it keeps its value and counts as changed.
-TakenValue invalidate_value_locked(StoredAttribute *entry) {
+// attribute may have nothing to produce one, so it keeps its value and counts as changed. The caller marks the observers.
+TakenValue give_up_value_locked(StoredAttribute *entry) {
     TakenValue taken;
     if (entry->ruleIndex != 0 && !entry->external) {
         taken = take_value_locked(entry);
@@ -435,6 +435,12 @@ TakenValue invalidate_value_locked(StoredAttribute *entry) {
         count_change_locked(entry);
         entry->needsEvaluation = entry->external;
     }
+    return taken;
+}
+
+// Called with attributeLock held.
+TakenValue invalidate_value_locked(StoredAttribute *entry) {
+    TakenValue taken = give_up_value_locked(entry);
     invalidateObservers(entry);
     return taken;
 }
@@ -1477,6 +1483,24 @@ void OAGGraphInvalidateValue(OAGAttribute attribute) {
     pthread_mutex_unlock(&attributeLock);
     taken.destroy();
     notify_invalidation(invalidated);
+}
+
+// GUESS: every rule of the graph gives up its value, as with OAGGraphInvalidateValue, but the host, which asked for
+// it, is not called back. A running rule keeps its value, and so do values set from outside: nothing could produce them.
+const void OAG::Graph::value_mark_all() const OAG_NOEXCEPT {
+    std::vector<TakenValue> taken;
+    std::vector<OAGAttribute> invalidated;
+    pthread_mutex_lock(&attributeLock);
+    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+        if (entry->data != this || entry->subgraphInvalid || entry->updating) continue;
+        if (entry->ruleIndex == 0 || entry->external) continue;
+        taken.push_back(give_up_value_locked(entry));
+        invalidated.push_back(entry->id);
+    }
+    // One walk for all: one for each would visit a chain of n rules n times.
+    walk_observers(std::move(invalidated), nullptr);
+    pthread_mutex_unlock(&attributeLock);
+    for (auto &value : taken) value.destroy();
 }
 
 void OAGGraphVerifyType(OAGAttribute attribute, OAGTypeID type) {

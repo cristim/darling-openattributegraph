@@ -53,10 +53,6 @@ bool OAG::Graph::updates_are_hidden() OAG_NOEXCEPT {
     return value != frame_of(value);
 }
 
-const void OAG::Graph::value_mark_all() const OAG_NOEXCEPT {
-    // TODO
-}
-
 void OAG::Graph::all_start_profiling(uint32_t) OAG_NOEXCEPT {
     // TODO
 }

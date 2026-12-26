@@ -6,6 +6,7 @@
 #include <OpenAttributeGraphCxx/Graph/Graph.hpp>
 #include <OpenAttributeGraphCxx/Misc/assert.hpp>
 #include <OpenAttributeGraphCxx/Data/ClosureFunction.hpp>
+#include "../Attribute/AttributeUse.hpp"
 #include <new>
 #include <pthread.h>
 
@@ -233,13 +234,24 @@ void OAGGraphSetNeedsUpdate(OAGGraphRef graph) {
     graph->context.set_needs_update();
 }
 
+// GUESS: a subgraph invalidated while deferring is detached at once, and its attributes are destroyed at the end.
+// The hold is that of a running rule, so it delays the destructions of other graphs too.
 bool OAGGraphBeginDeferringSubgraphInvalidation(OAGGraphRef graph) {
-    // TODO
-    return false;
+    if (graph->context.isInvalid()) {
+        OAG::precondition_failure("invalidated graph");
+    }
+    // Before the count, so that an end never gives up a hold that is not there yet.
+    OAGAttributesBeginUse();
+    return graph->context.get_graph().subgraphInvalidationDeferrals++ != 0;
 }
 
+// Deferrals of several threads overlap, so each end releases one hold, whichever began first.
+// The graph may have been invalidated since the matching begin.
 void OAGGraphEndDeferringSubgraphInvalidation(OAGGraphRef graph, bool was_deferring) {
-    // TODO
+    auto &deferrals = graph->context.get_graph().subgraphInvalidationDeferrals;
+    uint32_t count = deferrals.load();
+    while (count != 0 && !deferrals.compare_exchange_weak(count, count - 1)) {}
+    if (count != 0) OAGAttributesEndUse(OAGAttributeNil);
 }
 
 #if OAG_TARGET_OS_DARWIN
