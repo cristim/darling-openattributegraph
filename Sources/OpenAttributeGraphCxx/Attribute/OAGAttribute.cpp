@@ -12,6 +12,7 @@
 #include <OpenAttributeGraphCxx/Runtime/metadata.hpp>
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <optional>
 #include <pthread.h>
 #include <type_traits>
@@ -47,8 +48,14 @@ thread_local bool updatingCallbackOnly = false;
 // How deep the uses of a thread nest, and the graphs it has used since the outermost one began.
 struct ThreadUses {
     uint32_t depth = 0;
-    // Allocated while something is held.
-    std::vector<OAG::DestructionQueue *> *held = nullptr;
+    uint32_t count = 0;
+    // Room without an allocation for what most uses hold; `more` takes the rest.
+    OAG::DestructionQueue *first[2] = {};
+    std::vector<OAG::DestructionQueue *> *more = nullptr;
+
+    OAG::DestructionQueue *held(uint32_t i) const {
+        return i < std::size(first) ? first[i] : (*more)[i - std::size(first)];
+    }
 };
 // pthread key destructors can use a graph after C++ thread_local destructors ran.
 static_assert(std::is_trivially_destructible_v<ThreadUses>);
@@ -68,20 +75,29 @@ bool contains(const std::vector<OAG::DestructionQueue *> &queues, const OAG::Des
 void hold_locked(OAG::DestructionQueue *queue) {
     ThreadUses *uses = activeUses;
     if (uses == nullptr) return;
-    if (uses->held == nullptr) uses->held = new std::vector<OAG::DestructionQueue *>;
-    if (contains(*uses->held, queue)) return;
-    uses->held->push_back(queue);
+    for (uint32_t i = 0; i < uses->count; ++i) {
+        if (uses->held(i) == queue) return;
+    }
+    if (uses->count < std::size(uses->first)) {
+        uses->first[uses->count] = queue;
+    } else {
+        if (uses->more == nullptr) uses->more = new std::vector<OAG::DestructionQueue *>;
+        uses->more->push_back(queue);
+    }
+    ++uses->count;
     ++queue->holds;
 }
 
-// Called with attributeLock held. Gives up what a thread holds, frees the list and returns it.
-std::vector<OAG::DestructionQueue *> release_held(ThreadUses &uses) {
-    std::vector<OAG::DestructionQueue *> released;
-    if (uses.held != nullptr) released.swap(*uses.held);
-    delete uses.held;
-    uses.held = nullptr;
-    for (auto *queue : released) --queue->holds;
-    return released;
+// Called with attributeLock held. Gives up what a thread holds, adding it to `used` if given.
+void release_held(ThreadUses &uses, std::vector<OAG::DestructionQueue *> *used = nullptr) {
+    for (uint32_t i = 0; i < uses.count; ++i) {
+        auto *queue = uses.held(i);
+        --queue->holds;
+        if (used != nullptr && !contains(*used, queue)) used->push_back(queue);
+    }
+    delete uses.more;
+    uses.more = nullptr;
+    uses.count = 0;
 }
 }
 
@@ -884,9 +900,7 @@ void destroy_invalidated_locked(std::vector<OAG::DestructionQueue *> &used, OAGA
         round.erase(std::remove(round.begin(), round.end(), queue), round.end());
     };
     for (;;) {
-        for (auto *queue : release_held(uses)) {
-            if (!contains(used, queue)) used.push_back(queue);
-        }
+        release_held(uses, &used);
         round.clear();
         for (auto *queue : used) {
             if (queue->pending && queue->holds == 0 && !queue->destroying && (!queue->handingOver || queue == handed)) {
@@ -986,11 +1000,13 @@ void OAGAttributesEndUse(OAGAttribute keep) {
     if (--uses.depth != 0) return;
     // Only this thread's own get here: borrowed ones are inside the use of their thread.
     activeUses = nullptr;
-    if (uses.held == nullptr) return;
+    if (uses.count == 0) return;
     const void *handlerGraph = OAGSwiftMainThreadHandlerGraph();
     pthread_mutex_lock(&attributeLock);
     // Nothing waits in most graphs: give them up without collecting them.
-    if (std::none_of(uses.held->begin(), uses.held->end(), [](const auto *queue) { return queue->pending; })) {
+    bool pending = false;
+    for (uint32_t i = 0; i < uses.count; ++i) pending = pending || uses.held(i)->pending;
+    if (!pending) {
         release_held(uses);
         pthread_mutex_unlock(&attributeLock);
         return;
