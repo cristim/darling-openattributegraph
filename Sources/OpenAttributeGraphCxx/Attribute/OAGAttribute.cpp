@@ -1621,16 +1621,16 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
             drop_given_up_inputs(entry);
         }
         const bool changed = entry->generation != generation;
-        // Ending the use runs destroy() and deinitializers, which may take the value away: evaluate again then. Not a
-        // rule that its own run left stale, as one without output or a cancelled one, and not for an input they
-        // changed, which the next read brings in: either could go on for ever.
-        const bool leftStale = is_stale_locked(entry);
+        // Ending the use runs destroy() and deinitializers, which may take the value away: evaluate again then, and
+        // only then. A run that ended without a value, or an input they changed, could go on for ever. A cancelled
+        // rule kept its old value, so it counts.
+        const bool hadValue = entry->hasValue;
         unlock_attributes();
         OAG::trace::emit(traced, &OAGTrace::end_update_attribute, attribute, changed);
         if (previous == OAGAttributeNil) OAG::trace::emit(traced, &OAGTrace::end_update_stack, changed);
         OAGAttributesEndUse(attribute);
         pthread_mutex_lock(&attributeLock);
-        needsUpdate = !leftStale && !entry->hasValue && is_stale_locked(entry);
+        needsUpdate = hadValue && !entry->hasValue;
     }
     // Attribute.unsafeBitCast intentionally reads a single-field wrapper using the
     // field's metadata (for example ReferenceDateModifier as Date?). Keep the
