@@ -127,14 +127,15 @@ func OAGSwiftUpdateRule(_ index: Int, _ body: UnsafeMutableRawPointer, _ attribu
     // until the rule of this thread ends.
     let update = Graph.clearUpdate()
     let uses = OAGGraphCurrentThreadUses()
+    var modified = AnyAttribute.currentWasModified
     handler.run {
         let outerUses = OAGGraphExchangeThreadUses(uses)
         let outerUpdate = Graph.clearUpdate()
         Graph.setUpdate(update)
         var subgraph = Subgraph.current.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) }
-        let outerAttribute = OAGGraphExchangeUpdatingAttribute(attribute, &subgraph)
+        let outerAttribute = OAGGraphExchangeUpdatingAttribute(attribute, &subgraph, &modified)
         defer {
-            _ = OAGGraphExchangeUpdatingAttribute(outerAttribute, &subgraph)
+            _ = OAGGraphExchangeUpdatingAttribute(outerAttribute, &subgraph, &modified)
             Graph.setUpdate(outerUpdate)
             _ = OAGGraphExchangeThreadUses(outerUses)
         }
@@ -191,7 +192,8 @@ private final class MainThreadHandler {
 @_silgen_name("OAGGraphExchangeUpdatingAttribute")
 private func OAGGraphExchangeUpdatingAttribute(
     _ attribute: AnyAttribute,
-    _ subgraph: inout UnsafeRawPointer?
+    _ subgraph: inout UnsafeRawPointer?,
+    _ modified: inout Bool
 ) -> AnyAttribute
 
 @_silgen_name("OAGGraphCurrentThreadUses")

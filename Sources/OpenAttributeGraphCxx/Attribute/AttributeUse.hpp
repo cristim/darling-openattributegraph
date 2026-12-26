@@ -38,4 +38,10 @@ struct AttributeUse {
 };
 }
 
+// Used by the Swift side of this library (Graph.swift) when a rule runs through a main thread handler, possibly on
+// another thread: makes `attribute` the attribute being updated on the calling thread and returns the previous one,
+// and swaps `subgraph` and `modified` with what is recorded for it.
+extern "C" OAGAttribute OAGGraphExchangeUpdatingAttribute(OAGAttribute attribute, const void **subgraph,
+                                                          bool *modified);
+
 #endif /* AttributeUse_hpp */
