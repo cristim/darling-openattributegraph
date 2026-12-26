@@ -173,8 +173,7 @@ struct SearchCompatibilityTests {
         let subgraph = Subgraph(graph: graph)
         let source = make(subgraph, 1).identifier
         subgraph.invalidate()
-        // Which identifier Apple's framework reports here was not measured.
-        #expect(visited(source, .searchOutputs).count == 1)
+        #expect(visited(source, .searchOutputs) == [source])
         withExtendedLifetime((graph, subgraph)) {}
     }
 
@@ -293,5 +292,323 @@ struct SearchCompatibilityTests {
         child.invalidate()
         #expect(!child.intersects(flags: first))
         withExtendedLifetime((graph, parent, child, apart)) {}
+    }
+
+    // The one that reads through it is invalidated at the first call of each search.
+    @Test
+    func keepsWhatIsInvalidatedUnderADeferral() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let doomed = Subgraph(graph: graph)
+        let source = make(subgraph, 1)
+        let reader = sum(doomed, source)
+        let outer = sum(subgraph, reader)
+        #expect(outer.value == 1)
+        let all = [source, reader, outer].map(\.identifier)
+
+        let wasDeferring = graph.beginDeferringSubgraphInvalidation()
+        #expect(visited(all[0], .searchOutputs) { if doomed.isValid { doomed.invalidate() } } == all)
+        #expect(visited(all[0], .searchOutputs) == all)
+        #expect(visited(all[1], .searchInputs) == [all[1], all[0]])
+        #expect(visited(all[1], .searchOutputs) == [all[1], all[2]])
+        graph.endDeferringSubgraphInvalidation(wasDeferring: wasDeferring)
+        #expect(visited(all[0], .searchOutputs) == [all[0]])
+        withExtendedLifetime((graph, subgraph, doomed)) {}
+    }
+
+    @Test
+    func goesNoFurtherFromAStartThatThePredicateInvalidates() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let doomed = Subgraph(graph: graph)
+        let source = make(subgraph, 1)
+        let reader = sum(doomed, source)
+        let outer = sum(subgraph, reader)
+        #expect(outer.value == 1)
+
+        #expect(visited(reader.identifier, .searchOutputs) { doomed.invalidate() } == [reader.identifier])
+        withExtendedLifetime((graph, subgraph, doomed)) {}
+    }
+
+    @Test
+    func ordersAReadThroughAnIndirectAttributeByTheIndirectOne() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let p = make(subgraph, 1)
+        let q = make(subgraph, 2)
+        let indirect = subgraph.apply { IndirectAttribute(source: p) }
+        let reader = sum(subgraph, q, indirect.projectedValue)
+        #expect(reader.value == 3)
+
+        #expect(visited(reader.identifier, .searchInputs) == [reader, q, p].map(\.identifier))
+        withExtendedLifetime((graph, subgraph)) {}
+    }
+
+    @Test
+    func followsADroppedInputUntilTheNewEvaluation() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let p = make(subgraph, 1)
+        let q = make(subgraph, 2)
+        let useQ = make(subgraph, 0)
+        let reader = subgraph.apply { Attribute(SumRule { useQ.wrappedValue == 0 ? [p] : [q] }) }
+        #expect(reader.value == 1)
+
+        useQ.value = 1
+        #expect(visited(reader.identifier, .searchInputs) == [reader, p, useQ].map(\.identifier))
+        #expect(reader.value == 2)
+        #expect(visited(reader.identifier, .searchInputs) == [reader, q, useQ].map(\.identifier))
+        #expect(visited(p.identifier, .searchOutputs) == [p.identifier])
+        withExtendedLifetime((graph, subgraph)) {}
+    }
+
+    @Test
+    func passesThroughAnIndirectAttributeWhoseSourceIsGone() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let doomed = Subgraph(graph: graph)
+        let source = make(doomed, 1)
+        let indirect = subgraph.apply { IndirectAttribute(source: source) }
+        let reader = sum(subgraph, indirect.projectedValue)
+        #expect(reader.value == 1)
+        doomed.invalidate()
+
+        #expect(visited(reader.identifier, .searchInputs) == [reader.identifier])
+        #expect(visited(indirect.identifier, .searchOutputs) == [reader.identifier])
+        withExtendedLifetime((graph, subgraph, doomed)) {}
+    }
+
+    @Test
+    func invalidationMovesTheLastChildIntoTheGap() {
+        for throughAnotherParent in [false, true] {
+            let graph = Graph()
+            let parent = Subgraph(graph: graph)
+            let other = Subgraph(graph: graph)
+            let b = Subgraph(graph: graph)
+            let c = Subgraph(graph: graph)
+            let d = Subgraph(graph: graph)
+            parent.addChild(b)
+            parent.addChild(c)
+            parent.addChild(d)
+            other.addChild(b)
+            if throughAnotherParent {
+                other.invalidate()
+            } else {
+                b.invalidate()
+            }
+            #expect(children(parent) == identifiers(d, c))
+            withExtendedLifetime((graph, parent, other, b, c, d)) {}
+        }
+    }
+
+    @Test
+    func removeChildMovesTheTagWithTheChild() {
+        let graph = Graph()
+        let parent = Subgraph(graph: graph)
+        let b = Subgraph(graph: graph)
+        let c = Subgraph(graph: graph)
+        let d = Subgraph(graph: graph)
+        parent.addChild(b, tag: 1)
+        parent.addChild(c, tag: 2)
+        parent.addChild(d, tag: 3)
+        parent.removeChild(b)
+
+        var tags: [UInt8] = []
+        for index in 0 ..< parent.childCount {
+            var tag: UInt8 = 0
+            _ = parent.child(at: index, tag: &tag)
+            tags.append(tag)
+        }
+        #expect(tags == [3, 2])
+        withExtendedLifetime((graph, parent, b, c, d)) {}
+    }
+
+    @Test
+    func countsWhatARuleMakesInAnAppliedSubgraphOnlyThere() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let applied = Subgraph(graph: graph)
+        var made: Attribute<Int>?
+        let rule = subgraph.apply {
+            Attribute(SumRule {
+                applied.apply {
+                    let new = Attribute(value: 1)
+                    new.flags = first
+                    made = new
+                }
+                return []
+            })
+        }
+        #expect(rule.value == 0)
+
+        #expect(!subgraph.intersects(flags: first))
+        #expect(applied.intersects(flags: first))
+        var listed: [AnyAttribute] = []
+        subgraph.forEach(first) { listed.append($0) }
+        #expect(listed == [])
+        applied.forEach(first) { listed.append($0) }
+        #expect(listed == [made?.identifier])
+        withExtendedLifetime((graph, subgraph, applied)) {}
+    }
+
+    @Test
+    func keepsWhatARunningRuleInvalidated() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let doomed = Subgraph(graph: graph)
+        let source = make(subgraph, 1)
+        let reader = sum(doomed, source)
+        let outer = sum(subgraph, reader)
+        #expect(outer.value == 1)
+
+        var before: [AnyAttribute] = []
+        var after: [AnyAttribute] = []
+        let searching = subgraph.apply {
+            Attribute(SumRule {
+                before = visited(source.identifier, .searchOutputs)
+                doomed.invalidate()
+                after = visited(source.identifier, .searchOutputs)
+                return []
+            })
+        }
+        #expect(searching.value == 0)
+        let all = [source, reader, outer].map(\.identifier)
+        #expect(before == all)
+        #expect(after == all)
+        withExtendedLifetime((graph, subgraph, doomed)) {}
+    }
+
+    @Test
+    func keepsViewsThatAreInvalidatedUnderADeferral() {
+        for indirect in [false, true] {
+            let graph = Graph()
+            let subgraph = Subgraph(graph: graph)
+            let doomed = Subgraph(graph: graph)
+            let source = make(subgraph, 1)
+            let view = doomed.apply {
+                indirect ? IndirectAttribute(source: source).projectedValue : source.unsafeOffset(at: 0, as: Int.self)
+            }
+            let reader = sum(subgraph, view)
+            #expect(reader.value == 1)
+            let both = [source, reader].map(\.identifier)
+
+            let wasDeferring = graph.beginDeferringSubgraphInvalidation()
+            doomed.invalidate()
+            #expect(visited(reader.identifier, .searchInputs) == [reader, source].map(\.identifier))
+            #expect(visited(source.identifier, .searchOutputs) == both)
+            // An indirect attribute to start at is not reported.
+            #expect(visited(view.identifier, .searchOutputs) == (indirect ? [reader.identifier] : both))
+            graph.endDeferringSubgraphInvalidation(wasDeferring: wasDeferring)
+            #expect(visited(reader.identifier, .searchInputs) == [reader.identifier])
+            withExtendedLifetime((graph, subgraph, doomed)) {}
+        }
+    }
+
+    @Test
+    func ordersASourceByTheSmallestIdentifierItWasReadBy() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let source = make(subgraph, 1)
+        let early = subgraph.apply { source.unsafeOffset(at: 0, as: Int.self) }
+        let q = make(subgraph, 2)
+        let late = subgraph.apply { source.unsafeOffset(at: 0, as: Int.self) }
+        let forward = sum(subgraph, early, q, late)
+        let backward = sum(subgraph, late, q, early)
+        let only = sum(subgraph, late, q)
+        #expect(forward.value == 4)
+        #expect(backward.value == 4)
+        #expect(only.value == 3)
+
+        #expect(visited(forward.identifier, .searchInputs) == [forward, source, q].map(\.identifier))
+        #expect(visited(backward.identifier, .searchInputs) == [backward, source, q].map(\.identifier))
+        #expect(visited(only.identifier, .searchInputs) == [only, q, source].map(\.identifier))
+        withExtendedLifetime((graph, subgraph)) {}
+    }
+
+    @Test
+    func visitsASourceReadBothWaysAtTheFirstPlace() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let p = make(subgraph, 1)
+        let q = make(subgraph, 2)
+        let indirect = subgraph.apply { IndirectAttribute(source: p) }
+        let reader = sum(subgraph, p, q, indirect.projectedValue)
+        let late = make(subgraph, 3)
+        let around = subgraph.apply { IndirectAttribute(source: late) }
+        let second = make(subgraph, 4)
+        let other = sum(subgraph, around.projectedValue, second, late)
+        #expect(reader.value == 4)
+        #expect(other.value == 10)
+
+        #expect(visited(reader.identifier, .searchInputs) == [reader, p, q].map(\.identifier))
+        #expect(visited(other.identifier, .searchInputs) == [other, late, second].map(\.identifier))
+        withExtendedLifetime((graph, subgraph)) {}
+    }
+
+    @Test
+    func reportsTheDestroyedSourceForAnOffsetStart() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let doomed = Subgraph(graph: graph)
+        let source = make(doomed, 1)
+        let view = subgraph.apply { source.unsafeOffset(at: 0, as: Int.self) }
+        let reader = sum(subgraph, view)
+        #expect(reader.value == 1)
+        doomed.invalidate()
+
+        #expect(visited(reader.identifier, .searchInputs) == [reader.identifier])
+        #expect(visited(view.identifier, .searchOutputs) == [source.identifier])
+        withExtendedLifetime((graph, subgraph, doomed)) {}
+    }
+
+    @Test
+    func passesAnIndirectInputToItsOtherReaders() {
+        for sourceGone in [false, true] {
+            let graph = Graph()
+            let subgraph = Subgraph(graph: graph)
+            let doomed = Subgraph(graph: graph)
+            let source = make(doomed, 1)
+            let indirect = subgraph.apply { IndirectAttribute(source: source) }
+            let one = sum(subgraph, indirect.projectedValue)
+            let two = sum(subgraph, indirect.projectedValue)
+            let direct = sum(subgraph, source)
+            #expect(one.value == 1)
+            #expect(two.value == 1)
+            if sourceGone {
+                doomed.invalidate()
+            } else {
+                #expect(direct.value == 1)
+            }
+
+            let expected = sourceGone ? [one, two] : [one, source, two, direct]
+            #expect(visited(one.identifier, [.searchInputs, .searchOutputs]) == expected.map(\.identifier))
+            withExtendedLifetime((graph, subgraph, doomed)) {}
+        }
+    }
+
+    @Test
+    func countsWhatARuleMakesInTheSubgraphItIsEvaluatedUnder() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let current = Subgraph(graph: graph)
+        var made: Attribute<Int>?
+        let rule = subgraph.apply {
+            Attribute(SumRule {
+                let new = Attribute(value: 1)
+                new.flags = first
+                made = new
+                return []
+            })
+        }
+        #expect(current.apply { rule.value } == 0)
+
+        #expect(!subgraph.intersects(flags: first))
+        #expect(current.intersects(flags: first))
+        var listed: [AnyAttribute] = []
+        subgraph.forEach(first) { listed.append($0) }
+        #expect(listed == [])
+        current.forEach(first) { listed.append($0) }
+        #expect(listed == [made?.identifier])
+        withExtendedLifetime((graph, subgraph, current)) {}
     }
 }
