@@ -1284,7 +1284,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
             for (auto *observer = entry->observers; observer != nullptr; observer = observer->next) {
                 if (observer->owner != recorder || !(observer->key == read_key(readAs))) continue;
                 observer->handed = owner->update;
-                if (owner->updating || recorder == updatingAttribute) observer->readItself = owner->update;
+                if (owner->updating) observer->readItself = owner->update;
             }
         }
     } else if (value != nullptr && recorder != attribute) {
@@ -1293,7 +1293,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
             observer->handed = owner->update;
             // A recorder that is not running has not seen the value: its next evaluation must still find it changed.
             // One running on another thread counts as running here.
-            if (owner->updating || recorder == updatingAttribute) {
+            if (owner->updating) {
                 observer->readItself = owner->update;
                 observer->known.observe(entry->generation, owner->update);
                 if (observer->read.observe(entry->generation, owner->update)) flags = OAGChangedValueFlagsChanged;
@@ -1336,8 +1336,9 @@ bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type)
         pthread_mutex_unlock(&attributeLock);
         return false;
     }
-    // Not an assignment from elsewhere, which marks every observer.
-    const bool stored = updatingAttribute == attribute;
+    // Not an assignment from elsewhere, which marks every observer, as is one from a callback of OAGGraphWithUpdate
+    // for a rule that is not running.
+    const bool stored = owner->updating && updatingAttribute == attribute;
     if (owner->hasValue && value == place.address) {
         count_change_locked(owner);
         invalidateObservers(owner, stored);
@@ -1536,8 +1537,27 @@ void OAGGraphWithUpdate(
     void (* callback)(const void *context OAG_SWIFT_CONTEXT) OAG_SWIFT_CC(swift),
     const void *context
 ) {
-    // TODO
-    callback(context);
+    // Keeps the attribute, and what the callback invalidates, until the callback returns.
+    const OAG::AttributeUse use;
+    const OAGAttribute previous = updatingAttribute;
+    const bool previousWasStale = updatingAttributeWasStale;
+    const void *previousSubgraph = updatingSubgraph;
+    // GUESS: what the callback reads, outputs and creates is the attribute's, as in its rule.
+    if (attribute != previous) updatingAttributeWasStale = false;
+    updatingAttribute = attribute;
+    updatingSubgraph = OAGSubgraphGetCurrent();
+    pthread_mutex_lock(&attributeLock);
+    const auto *entry = resolve_locked(attribute);
+    OAG::Graph *data = entry != nullptr ? entry->data : nullptr;
+    const OAGGraphRef graph = entry != nullptr ? entry->graph : nullptr;
+    pthread_mutex_unlock(&attributeLock);
+    {
+        const OAG::Graph::UpdateScope scope(data, graph);
+        callback(context);
+    }
+    updatingAttribute = previous;
+    updatingAttributeWasStale = previousWasStale;
+    updatingSubgraph = previousSubgraph;
 }
 
 namespace {
@@ -1581,9 +1601,12 @@ bool OAGGraphAnyInputsChanged(const OAGAttribute *excluded_inputs, size_t count)
     }
     bool changed = false;
     pthread_mutex_lock(&attributeLock);
-    // The rule is running, so the use of its evaluation keeps `owner`.
+    // The rule is running or in OAGGraphWithUpdate, and the use of either keeps `owner`.
     for (const auto &[entry, observer] : inputs_locked(owner, excluded_inputs, count)) {
-        if (observer->known.observe(entry->generation, owner->update)) {
+        // A rule that is not running has not seen the change: its next evaluation must still find it.
+        if (!owner->updating) {
+            changed = changed || observer->known.generation != entry->generation;
+        } else if (observer->known.observe(entry->generation, owner->update)) {
             observer->heard = owner->update;
             changed = true;
         }
