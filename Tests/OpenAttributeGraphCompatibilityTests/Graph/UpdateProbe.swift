@@ -104,6 +104,13 @@ private func rule(_ label: String, _ body: @escaping (Step, Int) -> Void) -> Att
     Attribute(Step(label: label, body: body))
 }
 
+// Attribute.init(_:initialValue:), exported but not in the interface the tests compile against.
+@_silgen_name("$s14AttributeGraph0A0V_12initialValueACyxGqd___xtc0D0Qyd__RszAA4RuleRd__lufC")
+private func seededRule<R: Rule>(_ rule: __owned R, _ initialValue: __owned R.Value) -> Attribute<R.Value>
+
+@_silgen_name("$s14AttributeGraph0A0V_12initialValueACyxGqd___xtc0D0Qyd__RszAA12StatefulRuleRd__lufC")
+private func seededStatefulRule<R: StatefulRule>(_ rule: __owned R, _ initialValue: __owned R.Value) -> Attribute<R.Value>
+
 private struct Seeded: Rule {
     let source: Attribute<Int>
 
@@ -139,7 +146,7 @@ private func seeded(_ question: String, stores: Int?) {
             probe(question, "run#\(n) had=\(step.old) modified=\(AnyAttribute.currentWasModified) input=\(input.value)")
             if let stores { step.store(stores + input.value) }
         }
-        let a = Attribute(step, initialValue: 3)
+        let a = seededStatefulRule(step, 3)
         state(question, "a", a)
         let reader = rule("r") { r, n in
             let (value, changed) = a.changedValue()
@@ -287,7 +294,7 @@ struct UpdateProbe {
     @Test func g_q01_seedStores() { seeded("q01", stores: 100) }
     @Test func g_q01_rule() {
         scene { _, _ in
-            let a = Attribute(Seeded(source: Attribute(value: 1)), initialValue: 3)
+            let a = seededRule(Seeded(source: Attribute(value: 1)), 3)
             state("q01", "a", a)
             read("q01", "a", a)
         }
@@ -455,11 +462,10 @@ struct UpdateProbe {
             let doomed = Subgraph(graph: graph)
             let a = doomed.apply { Attribute(value: 1) }
             let weak = AnyWeakAttribute(a.identifier)
-            probe("q19", "live description=\(weak) id=\(a.identifier) optional=\(AnyOptionalAttribute(weak).identifier.rawValue)")
+            probe("q19", "live description=\(weak) id=\(a.identifier)")
             probe("q19", "nil description=\(AnyWeakAttribute(nil))")
             doomed.invalidate()
             probe("q19", "dead description=\(weak)")
-            probe("q19", "dead optional=\(AnyOptionalAttribute(weak).identifier.rawValue)")
         }
     }
 
