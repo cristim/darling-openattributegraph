@@ -316,6 +316,32 @@ struct GraphUseTests {
         #expect(log.destroys == 1)
     }
 
+    // A child may belong to another graph than the subgraph that is walked.
+    @Test
+    func walkingASubgraphKeepsWhatItListsInAChildOfAnotherGraph() {
+        let parent = Subgraph(graph: busyGraph)
+        let child = Subgraph(graph: graph)
+        defer { withExtendedLifetime((parent, child)) {} }
+        parent.addChild(child)
+        let finished = DispatchSemaphore(value: 0)
+        let log = Log()
+        let flags = AnyAttribute.Flags(rawValue: 1)
+        makeProbe(in: child, Probe(log: log)).identifier.flags = flags
+
+        var listed = 0
+        parent.forEach(flags) { _ in
+            listed += 1
+            Thread {
+                child.invalidate()
+                finished.signal()
+            }.start()
+            #expect(wait(finished))
+            #expect(log.destroys == 0)
+        }
+        #expect(listed == 1)
+        #expect(log.destroyedHere == [true])
+    }
+
     @Test
     func aValueCachedWhileBodiesAreComparedIsShared() {
         let subgraph = Subgraph(graph: graph)
