@@ -46,6 +46,12 @@ private func wasCancelled() -> Bool {
     return symbol("AGGraphUpdateWasCancelled", F.self)(target)
 }
 
+private func anyChanged() -> Bool {
+    typealias F = @convention(c) (UnsafePointer<UInt32>, Int) -> Bool
+    var none: UInt32 = 0
+    return symbol("AGGraphAnyInputsChanged", F.self)(&none, 0)
+}
+
 private func setDeadline(_ value: UInt64, _ graph: Handle? = nil) {
     typealias F = @convention(c) (Handle, UInt64) -> Void
     symbol("AGGraphSetDeadline", F.self)(graph ?? target, value)
@@ -129,7 +135,7 @@ private func canceller(
 ) -> Attribute<Int> {
     rule(question, label) { step, n in
         let (read, changed) = input.changedValue()
-        probe("\(question).input", "\(label)#\(n) \(read) changed=\(changed) any=\(Graph.anyInputsChanged(excluding: []))")
+        probe("\(question).input", "\(label)#\(n) \(read) changed=\(changed) any=\(anyChanged())")
         if store == .before { step.store(100 + read) }
         if cancels(n) {
             cancel()
@@ -406,7 +412,7 @@ struct UpdateProbe {
                 let first = x.changedValue()
                 if n == 2 { cancel() }
                 let second = y.changedValue()
-                probe("q10.changed", "#\(n) x=\(first.changed) y=\(second.changed) any=\(Graph.anyInputsChanged(excluding: []))")
+                probe("q10.changed", "#\(n) x=\(first.changed) y=\(second.changed) any=\(anyChanged())")
                 if n != 2 || y.value > 0 { step.store(first.value + second.value) }
                 if n == 1 { _ = z.value }
             }
