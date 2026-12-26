@@ -39,6 +39,9 @@ struct FrameSnapshot {
 FrameSnapshot snapshot_frame(OAGAttribute rule);
 
 struct EdgeSnapshot {
+    // The node whose value is read, and the offset in it.
+    OAGAttribute node;
+    uint64_t nodeOffset;
     // The attribute read, or the indirect one it was read through, and the offset in that.
     OAGAttribute source;
     uint64_t offset;
@@ -49,6 +52,12 @@ struct EdgeSnapshot {
 
 struct NodeSnapshot {
     OAGAttribute id;
+    // Only compared.
+    const void * _Nullable subgraph;
+    uint8_t state;
+    // Of the rule's type, and the bytes that its body and value take.
+    uint32_t typeFlags;
+    size_t size;
     const swift::metadata * _Nonnull bodyType;
     const swift::metadata * _Nonnull valueType;
     // Copies that the graph snapshot owns. None of a running rule's body, which it may be mutating.
@@ -65,8 +74,21 @@ struct IndirectSnapshot {
     EdgeSnapshot source;
 };
 
+struct SubgraphSnapshot {
+    // Only compared.
+    const void * _Nonnull subgraph;
+    uint64_t id;
+    uint64_t context;
+    std::vector<size_t> nodes;
+};
+
 struct GraphSnapshot {
-    // Newest first.
+    uint64_t id = 0;
+    uint64_t nodeCount = 0, createdNodes = 0, subgraphCount = 0, createdSubgraphs = 0;
+    uint64_t transactions = 0, updates = 0, changes = 0;
+    // In creation order.
+    std::vector<SubgraphSnapshot> subgraphs;
+    // By subgraph, newest first in each.
     std::vector<NodeSnapshot> nodes;
     std::vector<IndirectSnapshot> indirects;
 
@@ -78,6 +100,8 @@ struct GraphSnapshot {
 };
 
 class Graph;
+// The valid subgraphs of the graph, without their nodes (OAGSubgraph.cpp).
+std::vector<SubgraphSnapshot> subgraphs_of(const Graph &graph);
 // Invalidated attributes are left out. Values are copied only with `values`.
 GraphSnapshot snapshot_graph(const Graph &graph, bool values);
 
@@ -85,6 +109,10 @@ GraphSnapshot snapshot_graph(const Graph &graph, bool values);
 constexpr size_t kTruncationLimit = 1024;
 // The "graph/dot" text. It runs Swift code, so no lock may be held.
 std::string dot_description(const GraphSnapshot &snapshot, size_t limit);
+// Descriptions as both formats show them. The last two run Swift code; the last is false without a value.
+std::string type_description(const swift::metadata * _Nonnull type, size_t limit);
+std::string body_description(const NodeSnapshot &node, size_t limit);
+bool value_description(const NodeSnapshot &node, size_t limit, std::string &result);
 } /* OAG */
 
 #endif /* AttributeSnapshot_hpp */

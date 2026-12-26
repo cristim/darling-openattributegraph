@@ -165,6 +165,16 @@ private func dot(_ graph: Graph?, _ options: [DescriptionOption: Any]) -> String
     return Graph.description(graph, options: all as NSDictionary) as? String
 }
 
+private func description(_ graph: Graph?, _ options: [String: Any] = [:]) -> NSDictionary? {
+    var all = options
+    all["format"] = "graph/dict"
+    return Graph.description(graph, options: all as NSDictionary) as? NSDictionary
+}
+
+private func list(_ dictionary: NSDictionary?, _ key: String) -> [NSDictionary] {
+    dictionary?[key] as? [NSDictionary] ?? []
+}
+
 private func inputs(_ dictionary: NSDictionary?) -> [NSDictionary] {
     dictionary?["inputs"] as? [NSDictionary] ?? []
 }
@@ -420,6 +430,90 @@ struct GraphDescriptionTests {
             #expect(dot(graph, [.includeValues: true, .truncationLimit: 0]) == expected("… → …"))
             #expect(dot(nil, [:]) == nil)
         }
+    }
+
+    @Test
+    func dictionaryDescribesNodesEdgesSubgraphsAndTypes() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let child = Subgraph(graph: graph)
+        subgraph.apply {
+            let input = Attribute(value: 1234)
+            let pair = Attribute(value: FramePair(first: 11, second: 22))
+            let offset = pair[keyPath: \FramePair.second]
+            let indirect = IndirectAttribute(source: input)
+            let sum = Attribute(DotSum(left: offset, right: indirect.projectedValue))
+            #expect(sum.value == 1256)
+            let idle = child.apply { Attribute(DotStep { input.value }) }
+            input.value = 99
+
+            let top = description(graph, ["include-values": true])
+            #expect(keys(top) == ["version", "graphs"])
+            #expect(number(top, "version") == 2)
+            let entry = list(top, "graphs").first
+            #expect(number(entry, "id") == Int(graph.counter(for: .graphID)))
+            let counters = entry?["counters"] as? NSDictionary
+            #expect(keys(counters) == [
+                "nodes", "created_nodes", "subgraphs", "created_subgraphs", "transactions", "updates", "changes",
+            ])
+            #expect(number(counters, "nodes") == 4)
+            #expect(number(counters, "subgraphs") == 2)
+            #expect(number(entry, "change_count") == Int(graph.counter(for: .changes)))
+            #expect(number(entry, "update_count") == Int(graph.counter(for: .updates)))
+            #expect(number(entry, "transaction_count") == Int(graph.counter(for: .transactions)))
+
+            let nodes = list(entry, "nodes")
+            #expect(nodes.map { number($0, "id") } ==
+                [sum.identifier, pair.identifier, input.identifier, idle.identifier].map { Int($0.rawValue) })
+            #expect(nodes.map { number($0, "flags") } == [25, 8, 8, 17])
+            #expect(nodes.map { number($0, "type") } == [0, 1, 2, 3])
+            #expect(nodes.map { $0["value"] as? String } ==
+                ["1256", "FramePair(first: 11, second: 22)", "99", nil])
+            #expect(nodes.first?["desc"] as? String == "DotSum")
+
+            let edges = list(entry, "edges")
+            #expect(edges.map { number($0, "src") } == [1, 2])
+            #expect(edges.map { number($0, "dst") } == [0, 0])
+            #expect(edges.map { number($0, "offset") } == [MemoryLayout<Int>.stride, nil])
+            #expect(edges.map { number($0, "flags") } == [nil, 8])
+
+            let types = list(entry, "types")
+            #expect(types.map { $0["name"] as? String } ==
+                ["DotSum", "External<FramePair>", "External<Int>", "DotStep"])
+            #expect(types.first?["value"] as? String == "Int")
+            #expect(number(types.first, "size") == 16)
+            #expect(number(types.first, "flags") == 10)
+            #expect(number(types.dropFirst().first, "flags") == 19)
+
+            let subgraphs = list(entry, "subgraphs")
+            #expect(subgraphs.map { $0["nodes"] as? [Int] } == [[0, 1, 2], [3]])
+            #expect(subgraphs.map { number($0, "context_id") } ==
+                Array(repeating: Int(graph.counter(for: .contextID)), count: 2))
+            #expect(number(subgraphs.first, "id") ?? .max < number(subgraphs.last, "id") ?? 0)
+            #expect(list(description(graph), "graphs").first.map { list($0, "nodes").first?["value"] == nil } == true)
+            withExtendedLifetime((idle, indirect)) {}
+        }
+        withExtendedLifetime(child) {}
+    }
+
+    @Test
+    func dictionaryListsOtherGraphsOnlyWithAllGraphs() {
+        let graph = Graph()
+        let other = Graph()
+        func ids(_ graph: Graph?, _ options: [String: Any]) -> [Int] {
+            list(description(graph, options), "graphs").compactMap { number($0, "id") }
+        }
+        let own = Int(graph.counter(for: .graphID))
+        let second = Int(other.counter(for: .graphID))
+        #expect(ids(nil, [:]) == [])
+        #expect(ids(graph, [:]) == [own])
+        let all = ids(graph, ["all_graphs": true])
+        #expect(all.first == own)
+        #expect(all.filter { $0 == own }.count == 1)
+        #expect(all.contains(second))
+        #expect(ids(nil, ["all_graphs": true]).contains(second))
+        other.invalidate()
+        #expect(!ids(nil, ["all_graphs": true]).contains(second))
     }
 
     @Test
