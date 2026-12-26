@@ -119,253 +119,449 @@ private func setIndex(_ subgraph: Subgraph, _ value: UInt32) {
 @Suite(.enabled(if: compatibilityTestEnabled), .serialized)
 struct UpdateProbe {
     @Test
-    func g_searchDiamond() {
+    func g_moveOneParent() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
         let graph = Graph()
         var n = Names()
         let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
         n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let top = make(a, 1)
-        let left = sum(a, top), right = sum(a, top)
-        let bottom = sum(a, left, right)
-        let last = sum(a, bottom)
-        n.attributes = [(top.identifier.rawValue, "top"), (left.identifier.rawValue, "left"), (right.identifier.rawValue, "right"), (bottom.identifier.rawValue, "bottom"), (last.identifier.rawValue, "last")]
-        probe("search.unevaluated", n.search(top.identifier, .searchOutputs))
-        _ = last.value
-        probe("search.outputs", n.search(top.identifier, .searchOutputs))
-        probe("search.inputs", n.search(last.identifier, .searchInputs))
-        probe("search.none", n.search(left.identifier, []))
-        probe("search.both", n.search(left.identifier, [.searchInputs, .searchOutputs]))
-        probe("search.contextsOnly", n.search(left.identifier, .traverseGraphContexts))
-        probe("search.stop", n.search(top.identifier, .searchOutputs, stop: "left"))
-        probe("search.stopFirst", n.search(top.identifier, .searchOutputs, stop: "top"))
-        probe("search.counts", counts(graph))
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("moveOneParent", "start")
+        a.addChild(c, tag: 5)
+        _ = move(c, b)
+        probe("moveOneParent.after", "a \(n.tree(a)) | b \(n.tree(b)) | c \(n.tree(c))")
+        var tag: UInt8 = 99
+        if b.childCount > 0 { _ = b.child(at: 0, tag: &tag) }
+        probe("moveOneParent.tag", tag)
         withExtendedLifetime((graph, n)) {}
     }
 
     @Test
-    func g_searchDepth() {
+    func g_moveReversed() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
         let graph = Graph()
         var n = Names()
         let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
         n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let x = make(a, 1), y = make(a, 2)
-        let deep = sum(a, x)
-        let deeper = sum(a, deep)
-        let near = sum(a, deeper, y)
-        n.attributes = [(x.identifier.rawValue, "x"), (y.identifier.rawValue, "y"), (deep.identifier.rawValue, "deep"), (deeper.identifier.rawValue, "deeper"), (near.identifier.rawValue, "near")]
-        _ = near.value
-        probe("depth.inputs", n.search(near.identifier, .searchInputs))
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("moveReversed", "start")
+        a.addChild(c, tag: 5)
+        _ = move(b, c)
+        probe("moveReversed.after", "a \(n.tree(a)) | b \(n.tree(b)) | c \(n.tree(c))")
         withExtendedLifetime((graph, n)) {}
     }
 
     @Test
-    func g_searchContexts() {
+    func g_moveNoParent() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
         let graph = Graph()
         var n = Names()
         let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
         n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let other = Graph(shared: graph)
-        let sub = Subgraph(graph: other)
-        let source = make(a, 1)
-        let same = sum(a, source)
-        let far = sum(sub, source)
-        let back = sum(a, far)
-        n.attributes = [(source.identifier.rawValue, "source"), (same.identifier.rawValue, "same"), (far.identifier.rawValue, "far"), (back.identifier.rawValue, "back")]
-        _ = same.value
-        _ = back.value
-        probe("contexts.outputs", n.search(source.identifier, .searchOutputs))
-        probe("contexts.outputsTraverse", n.search(source.identifier, [.searchOutputs, .traverseGraphContexts]))
-        probe("contexts.inputs", n.search(back.identifier, .searchInputs))
-        probe("contexts.inputsTraverse", n.search(back.identifier, [.searchInputs, .traverseGraphContexts]))
-        withExtendedLifetime(sub) {}
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("moveNoParent", "start")
+        _ = move(c, b)
+        probe("moveNoParent.after", "b \(n.tree(b)) | c \(n.tree(c))")
         withExtendedLifetime((graph, n)) {}
     }
 
     @Test
-    func g_searchOffset() {
+    func g_moveNoParentReversed() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
         let graph = Graph()
         var n = Names()
         let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
         n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let source = make(a, 1)
-        let part = a.apply { source.unsafeOffset(at: 0, as: Int.self) }
-        let indirect = a.apply { IndirectAttribute(source: source) }
-        let viaPart = sum(a, part), viaIndirect = sum(a, indirect.projectedValue)
-        n.attributes = [(source.identifier.rawValue, "source"), (part.identifier.rawValue, "part"), (indirect.identifier.rawValue, "indirect"), (viaPart.identifier.rawValue, "viaPart"), (viaIndirect.identifier.rawValue, "viaIndirect")]
-        _ = viaPart.value
-        _ = viaIndirect.value
-        probe("offset.outputs", n.search(source.identifier, .searchOutputs))
-        probe("offset.inputsOfPartReader", n.search(viaPart.identifier, .searchInputs))
-        probe("offset.inputsOfIndirectReader", n.search(viaIndirect.identifier, .searchInputs))
-        probe("offset.fromPart", n.search(part.identifier, .searchOutputs))
-        probe("offset.fromIndirect", n.search(indirect.identifier, .searchOutputs))
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("moveNoParentReversed", "start")
+        b.addChild(d)
+        _ = move(d, c)
+        _ = move(a, d)
+        probe("moveNoParentReversed.after", "a \(n.tree(a)) | b \(n.tree(b)) | c \(n.tree(c)) | d \(n.tree(d))")
         withExtendedLifetime((graph, n)) {}
     }
 
     @Test
-    func g_searchInvalidates() {
+    func g_moveSameParent() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
         let graph = Graph()
         var n = Names()
         let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
         n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("moveSameParent", "start")
+        a.addChild(b)
+        a.addChild(c)
+        _ = move(b, a)
+        probe("moveSameParent.after", "a \(n.tree(a)) | b \(n.tree(b)) | c \(n.tree(c))")
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_moveNilOneParent() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("moveNilOneParent", "start")
+        a.addChild(b)
+        _ = move(b, nil)
+        probe("moveNil.after", "a \(n.tree(a)) | b \(n.tree(b))")
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_moveNilNoParent() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("moveNilNoParent", "start")
+        _ = move(b, nil)
+        probe("moveNilNoParent.after", "b \(n.tree(b))")
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_moveOwnChild() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("moveOwnChild", "start")
+        a.addChild(b)
+        b.addChild(c)
+        _ = move(b, c)
+        probe("moveOwnChild.after", "a \(n.tree(a)) | b \(n.tree(b)) | c \(n.tree(c))")
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_moveFlags() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("moveFlags", "start")
+        a.addChild(c)
+        make(c, 1).flags = one
+        _ = move(c, b)
+        probe("moveFlags.after", "a \(a.intersects(flags: one)) b \(b.intersects(flags: one)) c \(c.intersects(flags: one))")
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_addTwice() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("addTwice", "start")
+        a.addChild(b)
+        a.addChild(b)
+        probe("addTwice.after", "a \(n.tree(a)) | b \(n.tree(b))")
+        a.removeChild(b)
+        probe("addTwice.removed", "a \(n.tree(a)) | b \(n.tree(b))")
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_addTwiceOtherTag() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("addTwiceOtherTag", "start")
+        a.addChild(b, tag: 1)
+        a.addChild(b, tag: 2)
+        probe("addTwiceOtherTag.after", "a \(n.tree(a)) | b \(n.tree(b))")
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_removeOnce() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("removeOnce", "start")
+        a.addChild(b)
+        a.addChild(c)
+        a.addChild(d)
+        a.removeChild(b)
+        probe("removeOnce.after", "a \(n.tree(a)) | b \(n.tree(b))")
+        a.addChild(b)
+        probe("removeOnce.addedAgain", "a \(n.tree(a)) | b \(n.tree(b))")
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_removeStranger() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("removeStranger", "start")
+        a.removeChild(d)
+        probe("removeStranger.after", "a \(n.tree(a)) | d \(n.tree(d))")
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_addToInvalid() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("addToInvalid", "start")
+        a.invalidate()
+        a.addChild(b)
+        probe("addToInvalid.after", "a \(n.tree(a)) | b \(n.tree(b))")
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_addInvalid() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("addInvalid", "start")
+        b.invalidate()
+        a.addChild(b)
+        probe("addInvalid.after", "a \(n.tree(a)) | b \(n.tree(b))")
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_cycleAncestor() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("cycleAncestor", "start")
+        a.addChild(b)
+        b.addChild(a)
+        probe("cycleAncestor.found", a.isAncestor(of: b))
+        probe("cycleAncestor.stranger", a.isAncestor(of: d))
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_cycleFlags() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("cycleFlags", "start")
+        a.addChild(b)
+        b.addChild(a)
+        probe("cycleFlags.none", a.intersects(flags: one))
+        make(b, 1).flags = one
+        probe("cycleFlags.set", a.intersects(flags: one))
+        withExtendedLifetime((graph, n)) {}
+    }
+
+    @Test
+    func g_cycleUpdate() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
+        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("cycleUpdate", "start")
+        a.addChild(b)
+        b.addChild(a)
         let source = make(a, 1)
         let reader = sum(b, source)
-        let outer = sum(a, reader)
-        n.attributes = [(source.identifier.rawValue, "source"), (reader.identifier.rawValue, "reader"), (outer.identifier.rawValue, "outer")]
-        _ = outer.value
-        probe("searchInvalidates", "start")
-        probe("searchInvalidates", n.search(source.identifier, .searchOutputs) { b.invalidate() })
-        probe("searchInvalidates.after", "\(counts(graph))")
+        reader.flags = one
+        a.update(flags: one)
+        probe("cycleUpdate", reader.identifier.valueState.rawValue)
         withExtendedLifetime((graph, n)) {}
     }
 
     @Test
-    func g_tree() {
+    func g_cycleInvalidate() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
         let graph = Graph()
         var n = Names()
         let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
         n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        a.addChild(b, tag: 3)
-        b.addChild(c)
-        probe("tree.a", n.tree(a))
-        probe("tree.b", n.tree(b))
-        probe("tree.ancestor", "a-b \(a.isAncestor(of: b)) a-c \(a.isAncestor(of: c)) c-a \(c.isAncestor(of: a)) a-a \(a.isAncestor(of: a)) a-d \(a.isAncestor(of: d))")
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("cycleInvalidate", "start")
         a.addChild(b)
-        probe("tree.twice.a", n.tree(a))
-        probe("tree.twice.b", n.tree(b))
-        a.removeChild(b)
-        probe("tree.removedOnce.a", n.tree(a))
-        probe("tree.removedOnce.b", n.tree(b))
-        a.removeChild(d)
-        probe("tree.removedStranger.a", n.tree(a))
-        withExtendedLifetime((graph, n)) {}
-    }
-
-    @Test
-    func g_cycle() {
-        let graph = Graph()
-        var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        a.addChild(b)
-        probe("cycle", "start")
         b.addChild(a)
-        probe("cycle.a", n.tree(a))
-        probe("cycle.b", n.tree(b))
+        a.invalidate()
+        probe("cycleInvalidate.after", "a \(n.tree(a)) | b \(n.tree(b))")
         withExtendedLifetime((graph, n)) {}
     }
 
     @Test
-    func g_selfChild() {
+    func g_twoParentsInvalidate() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
         let graph = Graph()
         var n = Names()
         let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
         n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        probe("selfChild", "start")
-        a.addChild(a)
-        probe("selfChild.a", n.tree(a))
-        withExtendedLifetime((graph, n)) {}
-    }
-
-    @Test
-    func g_otherGraphChild() {
-        let graph = Graph()
-        var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let other = Subgraph(graph: Graph())
-        n.subgraphs.append((other, "other graph"))
-        probe("otherGraphChild", "start")
-        a.addChild(other)
-        probe("otherGraphChild.a", n.tree(a))
-        withExtendedLifetime((graph, n)) {}
-    }
-
-    @Test
-    func g_index() {
-        let graph = Graph()
-        var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        probe("index.symbols", "move \(symbol("AGSubgraphMove") != nil) get \(symbol("AGSubgraphGetIndex") != nil) set \(symbol("AGSubgraphSetIndex") != nil)")
-        probe("index.first", "\(String(describing: index(a))) \(String(describing: index(b)))")
-        setIndex(a, 7)
-        probe("index.set", "\(String(describing: index(a))) \(String(describing: index(b)))")
-        b.addChild(a)
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("twoParentsInvalidate", "start")
+        a.addChild(c)
         b.addChild(c)
-        probe("index.children", "\(n.tree(b)) \(String(describing: index(a))) \(String(describing: index(c)))")
+        a.invalidate()
+        probe("twoParents.after", "a \(n.tree(a)) | b \(n.tree(b)) | c \(n.tree(c))")
         withExtendedLifetime((graph, n)) {}
     }
 
     @Test
-    func g_move() {
+    func g_inputOrder() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
         let graph = Graph()
         var n = Names()
         let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
         n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        a.addChild(c, tag: 5)
-        b.addChild(c)
-        c.addChild(d)
-        probe("move.before", "c \(n.tree(c))")
-        let e = Subgraph(graph: graph)
-        n.subgraphs.append((e, "e"))
-        guard move(c, e) else { return probe("move", "no such function") }
-        probe("move.after", "a \(n.tree(a)) | b \(n.tree(b)) | c \(n.tree(c)) | e \(n.tree(e))")
-        var tag: UInt8 = 99
-        _ = e.childCount > 0 ? e.child(at: 0, tag: &tag) : nil
-        probe("move.tag", tag)
-        _ = move(c, nil)
-        probe("move.nil", "c \(n.tree(c)) | e \(n.tree(e))")
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("inputOrder", "start")
+        let p = make(a, 1), q = make(a, 2), r = make(a, 3)
+        n.attributes = [(p.identifier.rawValue, "p"), (q.identifier.rawValue, "q"), (r.identifier.rawValue, "r")]
+        let one = sum(a, r, p, q), two = sum(a, q, r, p)
+        n.attributes += [(one.identifier.rawValue, "rpq"), (two.identifier.rawValue, "qrp")]
+        _ = two.value
+        _ = one.value
+        probe("inputOrder.rpq", n.search(one.identifier, .searchInputs))
+        probe("inputOrder.qrp", n.search(two.identifier, .searchInputs))
+        probe("inputOrder.outputs", n.search(p.identifier, .searchOutputs))
+        r.value = 9
+        _ = one.value
+        _ = two.value
+        probe("inputOrder.again.rpq", n.search(one.identifier, .searchInputs))
+        probe("inputOrder.again.outputs", n.search(p.identifier, .searchOutputs))
         withExtendedLifetime((graph, n)) {}
     }
 
     @Test
-    func g_moveIntoDescendant() {
+    func g_inputOrderRules() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
         let graph = Graph()
         var n = Names()
         let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
         n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        a.addChild(b)
-        b.addChild(c)
-        probe("moveInto", "start")
-        _ = move(a, c)
-        probe("moveInto.after", "a \(n.tree(a)) | c \(n.tree(c))")
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("inputOrderRules", "start")
+        let p = make(a, 1)
+        let late = sum(a, p), early = sum(a, p)
+        let top = sum(a, early, late, p)
+        n.attributes = [(p.identifier.rawValue, "p"), (late.identifier.rawValue, "firstMade"), (early.identifier.rawValue, "secondMade"), (top.identifier.rawValue, "top")]
+        _ = top.value
+        probe("inputOrderRules", n.search(top.identifier, .searchInputs))
         withExtendedLifetime((graph, n)) {}
     }
 
     @Test
-    func g_moveToInvalid() {
+    func g_indirect() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
         let graph = Graph()
         var n = Names()
         let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
         n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        a.addChild(b)
-        c.invalidate()
-        probe("moveToInvalid", "start")
-        _ = move(b, c)
-        probe("moveToInvalid.after", "a \(n.tree(a)) | b \(n.tree(b)) | c \(n.tree(c))")
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("indirect", "start")
+        let source = make(a, 1)
+        let indirect = a.apply { IndirectAttribute(source: source) }
+        n.attributes = [(source.identifier.rawValue, "source"), (indirect.identifier.rawValue, "indirect")]
+        let reader = sum(a, indirect.projectedValue)
+        n.attributes.append((reader.identifier.rawValue, "reader"))
+        probe("indirect.same", "projected==identifier \(indirect.projectedValue.identifier == indirect.identifier)")
+        probe("indirect.unread", "none \(n.search(indirect.identifier, [])) in \(n.search(indirect.identifier, .searchInputs)) out \(n.search(indirect.identifier, .searchOutputs))")
+        _ = reader.value
+        probe("indirect.read", "none \(n.search(indirect.identifier, [])) in \(n.search(indirect.identifier, .searchInputs)) out \(n.search(indirect.identifier, .searchOutputs))")
         withExtendedLifetime((graph, n)) {}
     }
 
     @Test
-    func g_intersects() {
+    func g_searchDestroyedStart() {
+        alarm(20) // a loop without end becomes a crash
+        defer { alarm(0) }
         let graph = Graph()
         var n = Names()
         let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
         n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        a.addChild(b)
-        b.addChild(c)
-        let one = AnyAttribute.Flags(rawValue: 1), two = AnyAttribute.Flags(rawValue: 2)
-        probe("intersects.empty", "\(a.intersects(flags: one)) none \(a.intersects(flags: []))")
-        let value = make(c, 1)
-        probe("intersects.unflagged", "\(a.intersects(flags: one)) none \(a.intersects(flags: []))")
-        value.flags = one
-        probe("intersects.below", "a \(a.intersects(flags: one)) c \(c.intersects(flags: one)) other \(a.intersects(flags: two)) both \(a.intersects(flags: [one, two])) d \(d.intersects(flags: one))")
-        value.flags = []
-        probe("intersects.cleared", "a \(a.intersects(flags: one)) c \(c.intersects(flags: one))")
-        value.flags = one
-        b.removeChild(c)
-        probe("intersects.removed", "a \(a.intersects(flags: one)) c \(c.intersects(flags: one))")
+        let one = AnyAttribute.Flags(rawValue: 1)
+        _ = one
+        probe("searchDestroyedStart", "start")
+        let source = make(b, 1)
+        b.invalidate()
+        probe("searchDestroyed", n.search(source.identifier, .searchOutputs))
         withExtendedLifetime((graph, n)) {}
     }
 }
