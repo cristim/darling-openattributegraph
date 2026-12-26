@@ -1,5 +1,5 @@
 //
-//  TreeElementProbe.swift
+//  TreeElementProbe2.swift
 //  OpenAttributeGraphCompatibilityTests
 //
 //  Measurements of tree elements only, never for a pull request: prints "PROBE <question> <value>", asserts nothing.
@@ -216,226 +216,34 @@ private func environment(_ question: String, _ text: String?) {
     probe(question, "shouldRecordTree=\(Subgraph.shouldRecordTree)")
 }
 
+private func setOwnerRaw(_ subgraph: Subgraph, _ owner: UInt32) {
+    typealias F = @convention(c) (Handle, UInt32) -> Void
+    symbol("AGSubgraphSetTreeOwner", F.self)(pointer(subgraph), owner)
+}
+
+private func both(_ handle: Handle?) -> String {
+    guard let handle else { return "nil" }
+    return "next=\(children(handle).map(valueName)) next2=\(localChildren(handle).map(valueName))"
+}
+
 @MainActor
 @Suite(.enabled(if: compatibilityTestEnabled), .serialized)
 struct UpdateProbe {
-    // q00: are the guesses about the calls right.
-    @Test func g_q00_iteratorShapes() {
-        let (graph, s) = scene()
-        record(in: s, "a")
-        guard let r = root(s) else { return probe("q00.root", "nil") }
-        for kind in ["Child", "Node", "Value"] {
-            probe("q00.shape\(kind)", iterator("AGTreeElementMake\(kind)Iterator", r).1)
-        }
-        let list = nodes(r)
-        probe("q00.nodes", "\(list.list) end=\(list.end)")
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    // q01: the switch.
-    @Test func g_q01_unset() { environment("q01.unset", nil) }
-    @Test func g_q01_one() { environment("q01.env1", "1") }
-    @Test func g_q01_zero() { environment("q01.env0", "0") }
-
-    // q02: calls while recording is off.
-    @Test func g_q02_off() {
-        setenv("AG_TREE", "0", 1)
-        let (graph, s) = scene(record: false)
-        s.apply { element(make("c")) { add(make("v"), "k") } }
-        s.apply {
-            let value = make("swift")
-            Subgraph.beginTreeElement(value: value, flags: 0)
-            Subgraph.endTreeElement(value: value)
-        }
-        Subgraph.setShouldRecordTree()
-        probe("q02.off", dump(root(s)))
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    // q03: no current subgraph.
-    @Test func g_q03_begin() {
-        let (graph, s) = scene()
-        let a = s.apply { make("a") }
-        probe("q03.begin", "calling")
-        begin(a)
-        probe("q03.begin", "returned root=\(describe(root(s)))")
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    @Test func g_q03_add() {
-        let (graph, s) = scene()
-        let a = s.apply { make("a") }
-        probe("q03.add", "calling")
-        add(a, "k")
-        probe("q03.add", "returned root=\(describe(root(s)))")
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    @Test func g_q03_end() {
-        let (graph, s) = scene()
-        let a = s.apply { make("a") }
-        probe("q03.end", "calling")
-        end(a)
-        probe("q03.end", "returned")
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    // q04: unbalanced begin and end.
-    @Test func g_q04_endOnly() {
-        let (graph, s) = scene()
-        probe("q04.endOnly", "calling")
-        s.apply { end(make("a")) }
-        probe("q04.endOnly", "returned root=\(describe(root(s)))")
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    @Test func g_q04_stillOpen() {
-        let (graph, s) = scene()
-        s.apply { begin(make("a")) }
-        probe("q04.openAtRead", dump(root(s)))
-        s.apply { _ = make("later") }
-        probe("q04.nodeAfterLeavingApply", dump(root(s)))
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    @Test func g_q04_mismatch() {
+    // r1: read the element itself, not the element above it.
+    @Test func g_r01_readback() {
         let (graph, s) = scene()
         s.apply {
             let a = make("a"), b = make("b")
-            begin(a)
-            end(b)
-            _ = make("after")
+            element(a, 0xffff_fff1) { add(b, "k", 0xffff_fff2) }
         }
-        probe("q04.endOtherValue", dump(root(s)))
+        guard let r = root(s), let a = children(r).first, let v = values(a).first else { return probe("r01", "nothing") }
+        let type = { (f: String, h: Handle) in link(f, h).map { UnsafeRawPointer($0) == raw(Int.self) ? "Int" : "other" } ?? "nil" }
+        probe("r01.readback", "\(dump(a)) type=\(type("AGTreeElementGetType", a)) valueType=\(type("AGTreeValueGetType", v))"
+            + " rootType=\(type("AGTreeElementGetType", r)) parentIsRoot=\(parent(a) == r)")
         withExtendedLifetime((graph, s)) {}
     }
 
-    @Test func g_q04_outerFirst() {
-        let (graph, s) = scene()
-        s.apply {
-            let a = make("a"), b = make("b")
-            begin(a)
-            begin(b)
-            end(a)
-            _ = make("after")
-            add(a, "after")
-        }
-        probe("q04.endOuterWithInnerOpen", dump(root(s)))
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    // q05: does the open element belong to the thread or to the subgraph.
-    @Test func g_q05_node() {
-        let (graph, s) = scene()
-        let other = Subgraph(graph: graph)
-        s.apply { element(make("a")) { other.apply { _ = make("foreign") } } }
-        probe("q05.otherSubgraphNode", "s=\(dump(root(s))) other=\(dump(root(other)))")
-        withExtendedLifetime((graph, s, other)) {}
-    }
-
-    @Test func g_q05_element() {
-        let (graph, s) = scene()
-        let other = Subgraph(graph: graph)
-        s.apply { element(make("a")) { record(in: other, "b"); _ = make("after") } }
-        report("q05.otherSubgraphElement", s, other)
-        withExtendedLifetime((graph, s, other)) {}
-    }
-
-    @Test func g_q05_value() {
-        let (graph, s) = scene()
-        let other = Subgraph(graph: graph)
-        s.apply { element(make("a")) { other.apply { add(make("v"), "k") } } }
-        probe("q05.otherSubgraphValue", "s=\(dump(root(s))) other=\(dump(root(other)))")
-        withExtendedLifetime((graph, s, other)) {}
-    }
-
-    // q06: threads.
-    @Test func g_q06_threads() {
-        let (graph, s) = scene()
-        let a = s.apply { make("a") }
-        s.apply { begin(a) }
-        onThread {
-            s.apply {
-                _ = make("threadNode")
-                add(a, "thread")
-                element(make("threadChild"))
-            }
-        }
-        s.apply { end(a) }
-        probe("q06.threads", dump(root(s)))
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    // q07: what an element gives back.
-    @Test func g_q07_readback() {
-        let (graph, s) = scene()
-        s.apply {
-            let a = make("a"), b = make("b")
-            element(a, 0xffff_fff1) { add(b, "k", 0xffff_fff2); element(b, 1) }
-        }
-        guard let r = root(s) else { return probe("q07.readback", "no root") }
-        let type = link("AGTreeElementGetType", r).map { UnsafeRawPointer($0) == raw(Int.self) }
-        let valueType = values(r).first.flatMap { link("AGTreeValueGetType", $0) }.map { UnsafeRawPointer($0) == raw(Int.self) }
-        probe("q07.readback", "\(dump(r)) typeIsInt=\(type.map(String.init) ?? "nil") valueTypeIsInt=\(valueType.map(String.init) ?? "nil")"
-            + " rootParent=\(describe(parent(r))) childParent=\(describe(children(r).first.flatMap(parent)))"
-            + " sameHandleAgain=\(root(s) == r)")
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    // q08: several elements at the top.
-    @Test func g_q08_twoTops() {
-        let (graph, s) = scene()
-        s.apply { element(make("first")); element(make("second")) }
-        let r = root(s)
-        probe("q08.twoTops", "root=\(dump(r)) rootParent=\(describe(r.flatMap(parent)))")
-        s.apply { element(make("first")) }
-        probe("q08.sameValueAgain", dump(root(s)))
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    // q09: orders.
-    @Test func g_q09_order() {
-        let (graph, s) = scene()
-        s.apply {
-            element(make("top")) {
-                element(make("c1")); _ = make("n1"); add(make("v1"), "k1")
-                element(make("c2")); _ = make("n2"); add(make("v2"), "k2")
-                element(make("c3")); _ = make("n3"); add(make("v3"), "k3")
-            }
-        }
-        probe("q09.order", dump(root(s)))
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    // q10: which attributes are nodes.
-    @Test func g_q10_kinds() {
-        let (graph, s) = scene()
-        s.apply {
-            let source = make("before"), a = make("a")
-            element(a) {
-                _ = make("plain")
-                named(IndirectAttribute(source: source).projectedValue, "indirectProjected")
-                named(source.unsafeOffset(at: 0, as: Int.self), "offset")
-                let pair = IndirectAttribute(source: source)
-                names[pair.identifier.rawValue] = "indirect"
-            }
-        }
-        probe("q10.kinds", dump(root(s)))
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    @Test func g_q10_ruleRunInside() {
-        let (graph, s) = scene()
-        s.apply {
-            let rule = named(Attribute(Making()), "rule")
-            element(make("a")) { _ = rule.value }
-        }
-        probe("q10.ruleRunInside", dump(root(s)))
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    // q11: keys.
-    @Test func g_q11_copied() {
+    @Test func g_r02_keys() {
         let (graph, s) = scene()
         let text = strdup("key")!
         s.apply {
@@ -443,236 +251,128 @@ struct UpdateProbe {
             element(a) { addRaw(a, text); add(a, "dup"); add(a, "dup", 1); add(a, "") }
         }
         text.pointee = CChar(UInt8(ascii: "X"))
-        guard let r = root(s), let first = values(r).first else { return probe("q11.copied", "no value") }
-        probe("q11.copied", "\(values(r).map(describeValue)) samePointer=\(key(first) == UnsafePointer(text))")
+        guard let r = root(s), let a = children(r).first else { return probe("r02", "nothing") }
+        probe("r02.keys", "\(values(a).map(describeValue)) samePointer=\(values(a).last.map { key($0) == UnsafePointer(text) } ?? false)")
         withExtendedLifetime((graph, s)) {}
     }
 
-    @Test func g_q11_nilKey() {
+    // r3: how several owned subgraphs and own children are ordered, and where the two ways to walk differ.
+    @Test func g_r03_order() {
+        let (graph, top) = scene()
+        let one = Subgraph(graph: graph), two = Subgraph(graph: graph), three = Subgraph(graph: graph)
+        var n1: Attribute<Int>!, n2: Attribute<Int>!
+        top.apply {
+            element(make("a")) { n1 = make("n1"); element(make("e1")); n2 = make("n2"); element(make("e2")) }
+        }
+        setOwner(three, n2); setOwner(one, n1); setOwner(two, n1)
+        let a = children(root(top)!).first!
+        probe("r03.owned", "\(dump(a)) \(both(a))")
+        top.addChild(two); top.addChild(one); top.addChild(three)
+        probe("r03.added", both(a))
+        record(in: one, "x"); record(in: two, "y")
+        probe("r03.recorded", "\(dump(a)) roots=\([one, two, three].map { describe(root($0)) }) same=\(children(a).contains(root(one)!))")
+        withExtendedLifetime((graph, top, one, two, three)) {}
+    }
+
+    // r4: a subgraph owned by a node of another owned subgraph.
+    @Test func g_r04_nested() {
+        let (graph, top, child, _, n, _) = family()
+        let deep = Subgraph(graph: graph)
+        setOwner(child, n)
+        let c = record(in: child, "c")
+        setOwner(deep, c)
+        record(in: deep, "d")
+        let r = root(top)!
+        probe("r04.nested", "\(dump(r)) top:\(both(r)) a:\(both(children(r).first)) child:\(both(root(child))) deep:\(both(root(deep)))")
+        withExtendedLifetime((graph, top, child, deep)) {}
+    }
+
+    // r5: the owned subgraph has an element open.
+    @Test func g_r05_open() {
+        let (graph, top, child, _, n, _) = family()
+        setOwner(child, n)
+        child.apply { begin(make("open")) }
+        let a = children(root(top)!).first!
+        probe("r05.open", "\(both(a)) childRoot=\(describe(root(child))) childRootParent=\(describe(root(child).flatMap(parent)))")
+        withExtendedLifetime((graph, top, child)) {}
+    }
+
+    // r6: the owner set while an element is open.
+    @Test func g_r06_ownerWhileOpen() {
+        let (graph, top, child, _, n, _) = family()
+        var o: Attribute<Int>!
+        child.apply { o = make("open"); begin(o) }
+        setOwner(child, n)
+        let while_ = "\(dump(root(child))) parent=\(describe(root(child).flatMap(parent)))"
+        child.apply { end(o) }
+        probe("r06.ownerWhileOpen", "open: \(while_) closed: \(dump(root(child))) a:\(both(children(root(top)!).first))")
+        withExtendedLifetime((graph, top, child)) {}
+    }
+
+    @Test func g_r07_ownerChanged() {
+        let (graph, top, child, _, n, lone) = family()
+        setOwner(child, n); setOwner(child, lone)
+        probe("r07.changed", dump(root(top)))
+        setOwnerRaw(child, 2)
+        probe("r07.cleared", "\(dump(root(top))) child=\(dump(root(child)))")
+        withExtendedLifetime((graph, top, child)) {}
+    }
+
+    // r8: a subgraph owned by its own node.
+    @Test func g_r08_self() {
         let (graph, s) = scene()
-        probe("q11.nilKey", "calling")
-        s.apply { let a = make("a"); element(a) { addRaw(a, nil) } }
-        probe("q11.nilKey", dump(root(s)))
+        let c = record(in: s, "c")
+        setOwner(s, c)
+        probe("r08.self", "calling")
+        probe("r08.self", both(root(s)))
         withExtendedLifetime((graph, s)) {}
     }
 
-    // q12: a value outside any element.
-    @Test func g_q12_outside() {
-        let (graph, s) = scene()
-        s.apply { add(make("v"), "early") }
-        probe("q12.beforeAnyElement", dump(root(s)))
-        s.apply { element(make("a")); add(make("w"), "late") }
-        probe("q12.afterElement", dump(root(s)))
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    // q13 to q15: child subgraphs and owners.
-    @Test func g_q13_childOnly() {
-        let (graph, top, child, _, _, _) = family()
-        top.addChild(child)
-        record(in: child, "c")
-        report("q13.addChildNoOwner", top, child)
-        withExtendedLifetime((graph, top, child)) {}
-    }
-
-    @Test func g_q14_ownerBefore() {
-        let (graph, top, child, a, _, _) = family()
-        top.addChild(child)
-        setOwner(child, a)
-        record(in: child, "c")
-        report("q14.ownerValueBefore", top, child)
-        withExtendedLifetime((graph, top, child)) {}
-    }
-
-    @Test func g_q14_ownerAfter() {
-        let (graph, top, child, a, _, _) = family()
-        record(in: child, "c")
-        setOwner(child, a)
-        report("q14.ownerValueAfterNoAddChild", top, child)
-        withExtendedLifetime((graph, top, child)) {}
-    }
-
-    @Test func g_q14_ownerNode() {
+    // r9: the owner's subgraph or the owned one goes away while handles are read.
+    @Test func g_r09_ownerGone() {
         let (graph, top, child, _, n, _) = family()
         setOwner(child, n)
         record(in: child, "c")
-        report("q14.ownerIsNode", top, child)
+        top.invalidate()
+        probe("r09.ownerGone", dump(root(child)))
         withExtendedLifetime((graph, top, child)) {}
     }
 
-    @Test func g_q14_ownerLone() {
-        let (graph, top, child, _, _, lone) = family()
-        top.addChild(child)
-        setOwner(child, lone)
-        record(in: child, "c")
-        report("q14.ownerInNoElement", top, child)
-        withExtendedLifetime((graph, top, child)) {}
-    }
-
-    @Test func g_q14_createWithAttribute() {
-        let (graph, top, _, a, _, _) = family()
-        typealias F = @convention(c) (Handle, UInt32) -> Handle
-        let made = symbol("AGSubgraphCreate2", F.self)(pointer(graph), a.identifier.rawValue)
-        let child = Unmanaged<Subgraph>.fromOpaque(made).takeRetainedValue()
-        record(in: child, "c")
-        report("q14.createdWithAttribute", top, child)
-        withExtendedLifetime((graph, top, child)) {}
-    }
-
-    @Test func g_q14_ownerIsOwnElement() {
-        let (graph, s) = scene()
-        let c = record(in: s, "c")
-        probe("q14.ownerOwnElement", "calling")
-        setOwner(s, c)
-        probe("q14.ownerOwnElement", "root=\(describe(root(s))) rootParent=\(describe(root(s).flatMap(parent)))")
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    @Test func g_q14_ownerWhileOff() {
+    // r10: recording turned on after the subgraph exists, then an owner is set.
+    @Test func g_r10_late() {
         setenv("AG_TREE", "0", 1)
         alarm(20)
-        let graph = Graph()
-        let top = Subgraph(graph: graph), child = Subgraph(graph: graph)
-        let a = top.apply { make("a") }
-        setOwner(child, a)
+        let graph = Graph(), s = Subgraph(graph: graph)
+        s.apply { _ = make("early") }
+        probe("r10.off", "root=\(describe(root(s)))")
+        s.apply { add(make("v"), "k") }
+        probe("r10.valueOff", "root=\(describe(root(s)))")
         Subgraph.setShouldRecordTree()
-        top.apply { element(a) }
-        record(in: child, "c")
-        report("q14.ownerSetWhileOff", top, child)
+        s.apply { let a = make("a"), b = make("b"); element(a) { element(b) }; element(make("c")) }
+        probe("r10.on", dump(root(s)))
+        withExtendedLifetime((graph, s)) {}
+    }
+
+    // r11: which subgraph a node belongs to when the owner is an offset of a node.
+    @Test func g_r11_offsetOwner() {
+        let (graph, top, child, _, n, _) = family()
+        let offset = top.apply { named(n.unsafeOffset(at: 0, as: Int.self), "nOffset") }
+        setOwner(child, offset)
+        probe("r11.offsetOwner", dump(root(top)))
         withExtendedLifetime((graph, top, child)) {}
     }
 
-    // q16: invalidation.
-    @Test func g_q16_parentAfter() {
-        let (graph, top, child, a, _, _) = family()
-        top.addChild(child)
-        setOwner(child, a)
-        record(in: child, "c")
-        probe("q16.parentBefore", dump(root(top)))
-        child.invalidate()
-        probe("q16.parentAfterChildInvalidated", dump(root(top)))
-        withExtendedLifetime((graph, top, child)) {}
-    }
-
-    @Test func g_q16_rootOfInvalidated() {
+    // r12: a pointer rule or a cached value made while an element is open.
+    @Test func g_r12_iterators() {
         let (graph, s) = scene()
-        record(in: s, "a")
-        s.invalidate()
-        probe("q16.rootOfInvalidated", "calling")
-        probe("q16.rootOfInvalidated", describe(root(s)))
+        s.apply { element(make("a")) { add(make("v1"), "1"); _ = make("n1") } }
+        let a = children(root(s)!).first!
+        let values = iterator("AGTreeElementMakeValueIterator", a).0, nodes = iterator("AGTreeElementMakeNodeIterator", a).0
+        typealias V = @convention(c) (Handle) -> Handle?
+        typealias N = @convention(c) (Handle) -> UInt32
+        let nextValue = symbol("AGTreeElementGetNextValue", V.self), nextNode = symbol("AGTreeElementGetNextNode", N.self)
+        let ends = "\(nextValue(values) != nil) \(nextValue(values) == nil) \(nextValue(values) == nil) nodes \(name(nextNode(nodes))) \(name(nextNode(nodes))) \(nextNode(nodes)) \(nextNode(nodes))"
+        probe("r12.ends", ends)
         withExtendedLifetime((graph, s)) {}
-    }
-
-    @Test func g_q16_heldHandle() {
-        let (graph, s) = scene()
-        record(in: s, "a")
-        guard let r = root(s) else { return probe("q16.heldHandle", "no root") }
-        s.invalidate()
-        probe("q16.heldHandle", "calling")
-        probe("q16.heldHandle", dump(r))
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    @Test func g_q16_deferred() {
-        let (graph, s) = scene()
-        record(in: s, "a")
-        let was = graph.beginDeferringSubgraphInvalidation()
-        s.invalidate()
-        probe("q16.deferred", "calling")
-        let r = root(s)
-        probe("q16.deferred", dump(r))
-        graph.endDeferringSubgraphInvalidation(wasDeferring: was)
-        probe("q16.afterDeferral", describe(root(s)))
-        withExtendedLifetime((graph, s)) {}
-    }
-
-    @Test func g_q16_recordIntoInvalidated() {
-        let (graph, s) = scene()
-        let other = Subgraph(graph: graph)
-        let a = other.apply { make("a") }
-        s.invalidate()
-        probe("q16.recordIntoInvalidated", "calling")
-        s.apply { element(a) }
-        probe("q16.recordIntoInvalidated", describe(root(s)))
-        withExtendedLifetime((graph, s, other)) {}
-    }
-
-    // q17: an attribute of an element is destroyed while the element stays.
-    @Test func g_q17_destroyed() {
-        let (graph, s) = scene()
-        let other = Subgraph(graph: graph)
-        let gone = other.apply { make("gone") }
-        s.apply {
-            let a = make("a")
-            element(a) {
-                element(gone) { element(make("grandchild")) }
-                add(gone, "gone")
-                add(a, "kept")
-            }
-        }
-        probe("q17.before", dump(root(s)))
-        other.invalidate()
-        probe("q17.after", "calling")
-        probe("q17.after", dump(root(s)))
-        withExtendedLifetime((graph, s, other)) {}
-    }
-
-    @Test func g_q17_destroyedNode() {
-        let (graph, s) = scene()
-        let other = Subgraph(graph: graph)
-        s.apply { element(make("a")) { other.apply { _ = make("gone") } } }
-        probe("q17.nodeBefore", dump(root(s)))
-        other.invalidate()
-        probe("q17.nodeAfter", dump(root(s)))
-        withExtendedLifetime((graph, s, other)) {}
-    }
-
-    // q18: across graphs.
-    @Test func g_q18_twoGraphs() {
-        let (graph, s) = scene()
-        let second = Graph()
-        let other = Subgraph(graph: second)
-        let foreign = other.apply { make("foreign") }
-        s.apply {
-            element(make("a")) {
-                add(foreign, "foreign")
-                record(in: other, "b")
-            }
-        }
-        report("q18.twoGraphs", s, other)
-        withExtendedLifetime((graph, s, second, other)) {}
-    }
-
-    @Test func g_q18_ownerAcrossGraphs() {
-        let (graph, top, _, a, _, _) = family()
-        let second = Graph()
-        let child = Subgraph(graph: second)
-        probe("q18.ownerAcrossGraphs", "calling")
-        setOwner(child, a)
-        record(in: child, "c")
-        report("q18.ownerAcrossGraphs", top, child)
-        withExtendedLifetime((graph, top, second, child)) {}
-    }
-
-    // q19: an iterator while the element grows.
-    @Test func g_q19_mutation() {
-        let (graph, s) = scene()
-        let a = s.apply { make("a") }
-        s.apply { begin(a); element(make("c1")) }
-        guard let r = root(s) else { return probe("q19.mutation", "no root while open") }
-        let (state, _) = iterator("AGTreeElementMakeChildIterator", r)
-        typealias F = @convention(c) (Handle) -> Handle?
-        let next = symbol("AGTreeElementGetNextChild", F.self)
-        let first = describe(next(state))
-        s.apply { element(make("c2")); end(a) }
-        probe("q19.mutation", "first=\(first) then=\(describe(next(state))),\(describe(next(state))) atEndAgain=\(describe(next(state)))")
-        withExtendedLifetime((graph, s)) {}
-    }
-}
-
-private struct Making: Rule {
-    var value: Int {
-        _ = make("madeByRule")
-        return 1
     }
 }
