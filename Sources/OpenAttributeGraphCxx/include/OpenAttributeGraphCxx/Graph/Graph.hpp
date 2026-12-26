@@ -11,6 +11,7 @@
 #include <OpenAttributeGraph/OAGUniqueID.h>
 #include <OpenAttributeGraph/Private/CFRuntime.h>
 #include <OpenAttributeGraphCxx/Data/ClosureFunction.hpp>
+#include <atomic>
 
 OAG_ASSUME_NONNULL_BEGIN
 
@@ -94,16 +95,34 @@ public:
     #endif
 private:
     static pthread_key_t _current_update_key;
-    uint64_t _counter_4 = 0;
-    uint32_t _counter_8 = 0;
-    uint64_t _counter_0 = 0;
-    bool _counter_9 = false;
-    uint64_t _counter_5 = 0;
-    uint64_t _counter_1 = 0;
-    uint64_t _counter_2 = 0;
-    uint64_t _counter_10 = 0;
-    uint64_t _counter_3 = 0;
 public:
+    // A rule evaluation, subgraph update or update callback on this thread, linked to the outer one.
+    // OAGGraphClearUpdate sets the low bit of the thread's pointer to hide them from reads; they still count as updating.
+    class UpdateScope final {
+    public:
+        // `ref` is null once released. With `counts` false, the scope starts no transaction.
+        UpdateScope(Graph * _Nullable graph, OAGGraphRef _Nullable ref, bool counts = true) OAG_NOEXCEPT;
+        ~UpdateScope() OAG_NOEXCEPT;
+        UpdateScope(const UpdateScope &) = delete;
+        UpdateScope &operator=(const UpdateScope &) = delete;
+    private:
+        friend class Graph;
+        const Graph * _Nullable _graph;
+        const Context * _Nullable _context;
+        void * _Nullable _previous;
+    };
+
+    const OAGUniqueID id = OAGMakeUniqueID();
+    std::atomic<uint64_t> nodes{0};
+    std::atomic<uint64_t> createdNodes{0};
+    std::atomic<uint64_t> subgraphs{0};
+    std::atomic<uint64_t> createdSubgraphs{0};
+    // Rule reads and subgraph updates with something to do, on a thread that was not already updating the graph.
+    std::atomic<uint64_t> transactions{0};
+    std::atomic<uint64_t> updates{0};
+    std::atomic<uint64_t> changes{0};
+    std::atomic<uint64_t> mainThreadUpdates{0};
+
     #if OAG_OBJC_FOUNDATION
     static CFTypeRef description(const Graph * _Nullable graph, NSDictionary* dic);
     #endif /* OAG_OBJC_FOUNDATION */
@@ -117,18 +136,6 @@ public:
         make_keys();
         return _current_update_key;
     }
-
-    // A rule evaluation on this thread. OAGGraphClearUpdate sets the low bit of the thread's pointer to it, which hides
-    // it from reads.
-    class UpdateScope final {
-    public:
-        UpdateScope() OAG_NOEXCEPT;
-        ~UpdateScope() OAG_NOEXCEPT;
-        UpdateScope(const UpdateScope &) = delete;
-        UpdateScope &operator=(const UpdateScope &) = delete;
-    private:
-        void * _Nullable _previous;
-    };
 
     // True while OAGGraphClearUpdate hides the innermost update of this thread.
     static bool updates_are_hidden() OAG_NOEXCEPT;
@@ -150,51 +157,6 @@ public:
 
     const bool thread_is_updating() const OAG_NOEXCEPT;
     const bool is_context_updating(const OAG::Graph::Context&) const OAG_NOEXCEPT;
-    
-    OAG_INLINE OAG_CONSTEXPR
-    const uint64_t get_counter_4() const OAG_NOEXCEPT {
-        return _counter_4;
-    }
-    
-    OAG_INLINE OAG_CONSTEXPR
-    const uint32_t get_counter_8() const OAG_NOEXCEPT {
-        return _counter_8;
-    }
-    
-    OAG_INLINE OAG_CONSTEXPR
-    const uint64_t get_counter_0() const OAG_NOEXCEPT {
-        return _counter_0;
-    }
-    
-    OAG_INLINE OAG_CONSTEXPR
-    const bool get_counter_9() const OAG_NOEXCEPT {
-        return _counter_9;
-    }
-    
-    OAG_INLINE OAG_CONSTEXPR
-    const uint64_t get_counter_5() const OAG_NOEXCEPT {
-        return _counter_5;
-    }
-    
-    OAG_INLINE OAG_CONSTEXPR
-    const uint64_t get_counter_1() const OAG_NOEXCEPT {
-        return _counter_1;
-    }
-    
-    OAG_INLINE OAG_CONSTEXPR
-    const uint64_t get_counter_2() const OAG_NOEXCEPT {
-        return _counter_2;
-    }
-    
-    OAG_INLINE OAG_CONSTEXPR
-    const uint64_t get_counter_10() const OAG_NOEXCEPT {
-        return _counter_10;
-    }
-    
-    OAG_INLINE OAG_CONSTEXPR
-    const uint64_t get_counter_3() const OAG_NOEXCEPT {
-        return _counter_3;
-    }
 }; /* Graph */
 } /* OAG */
 

@@ -32,7 +32,7 @@ extern "C" const void *OAGSwiftMainThreadHandlerGraph();
 extern "C" void OAGSwiftRunOnMainThread(void (*function)(const void *context), const void *context);
 // Implemented with the subgraphs (OAGSubgraph.cpp).
 bool OAGSubgraphIsInvalidated(OAGSubgraphRef subgraph);
-OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph);
+OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph, OAG::Graph **data);
 
 namespace {
 thread_local OAGAttribute updatingAttribute = OAGAttributeNil;
@@ -169,6 +169,8 @@ struct StoredAttribute {
     bool selfDestroyed = false;
     // The number of bytes an offset attribute covers, 0 if it was created without one.
     uint64_t size = 0;
+    // The graph that counts this attribute, null for offset and indirect ones. It outlives `graph`.
+    OAG::Graph *data = nullptr;
 };
 
 pthread_mutex_t attributeLock = PTHREAD_MUTEX_INITIALIZER;
@@ -198,6 +200,12 @@ void registerAttribute(StoredAttribute *entry) {
     attributeTable.push_back(entry);
     entry->next = attributes;
     attributes = entry;
+}
+
+// Called with attributeLock held, for every new value and every signal.
+void count_change_locked(StoredAttribute *entry) {
+    ++entry->generation;
+    if (entry->data != nullptr) ++entry->data->changes;
 }
 
 // A value taken out of an attribute to be destroyed once attributeLock is released: destroying a value can run
@@ -424,7 +432,7 @@ TakenValue invalidate_value_locked(StoredAttribute *entry) {
         taken = take_value_locked(entry);
         entry->evaluated = false;
     } else {
-        ++entry->generation;
+        count_change_locked(entry);
         entry->needsEvaluation = entry->external;
     }
     invalidateObservers(entry);
@@ -637,6 +645,7 @@ void destroy_attribute(StoredAttribute *entry) {
     free(entry->storage);
     free(entry->typeInfo);
     if (entry->ruleIndex != 0) OAGSwiftReleaseRuleType(entry->ruleIndex);
+    if (entry->data != nullptr) --entry->data->nodes;
     delete entry;
 }
 
@@ -1122,9 +1131,14 @@ OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * 
     pthread_mutex_lock(&attributeLock);
     if (subgraph != nullptr) {
         // Under the lock: a release of the graph marks the subgraph first, or finds the attribute afterwards.
-        entry->graph = OAGSubgraphFindGraph(subgraph);
+        entry->graph = OAGSubgraphFindGraph(subgraph, &entry->data);
         // Without a graph it is like one whose graph was released after it was made.
         entry->graphDestroyed = entry->graph == nullptr;
+    }
+    if (entry->data != nullptr) {
+        ++entry->data->nodes;
+        ++entry->data->createdNodes;
+        if (entry->hasValue) ++entry->data->changes;
     }
     registerAttribute(entry);
     adopt_locked(entry, subgraph);
@@ -1144,8 +1158,14 @@ OAGAttribute current_reader() {
 // (`refuse`, for setting a part and prefetching), which then gives no value either.
 OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute recorder, OAGValueOptions options,
                    OAGTypeID type, bool weak, bool refuse = false) {
+    // A read of a rule from outside is a transaction, also when the rule is clean.
+    std::optional<OAG::Graph::UpdateScope> transaction;
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute);
+    if (entry != nullptr && entry->ruleIndex != 0 && !entry->external && entry->data != nullptr &&
+        !entry->data->thread_is_updating()) {
+        transaction.emplace(entry->data, entry->graph);
+    }
     // Identifiers are multiples of four and never reused, so an allocated one that is missing was destroyed.
     // A rule that was destroyed before it produced a value can never produce one, so it reads like a missing one.
     if (entry == nullptr && !weak) {
@@ -1231,7 +1251,14 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         const void *previousSubgraph = updatingSubgraph;
         updatingSubgraph = OAGSubgraphGetCurrent();
         {
-            const OAG::Graph::UpdateScope scope;
+            const OAG::Graph::UpdateScope scope(entry->data, entry->graph);
+            if (entry->data != nullptr) {
+                ++entry->data->updates;
+                if (entry->graph != nullptr && OAGSwiftMainThreadHandlerGraph() == entry->graph &&
+                    (OAGSwiftRuleFlags(entry->ruleIndex) & OAGAttributeTypeFlagsMainThread) != 0) {
+                    ++entry->data->mainThreadUpdates;
+                }
+            }
             OAGSwiftUpdateRule(entry->ruleIndex, entry->body, attribute);
         }
         updatingAttribute = previous;
@@ -1319,7 +1346,7 @@ bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type)
     // Not an assignment from elsewhere, which marks every observer.
     const bool stored = updatingAttribute == attribute;
     if (owner->hasValue && value == place.address) {
-        ++owner->generation;
+        count_change_locked(owner);
         invalidateObservers(owner, stored);
         pthread_mutex_unlock(&attributeLock);
         return true;
@@ -1353,7 +1380,7 @@ bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type)
                                     reinterpret_cast<swift::OpaqueValue *>(const_cast<void *>(value)));
     owner->hasValue = true;
     keep_set_value(owner);
-    ++owner->generation;
+    count_change_locked(owner);
     invalidateObservers(owner, stored);
     pthread_mutex_unlock(&attributeLock);
     replaced.destroy();

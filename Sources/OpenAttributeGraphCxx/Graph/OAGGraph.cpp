@@ -178,29 +178,36 @@ uint64_t OAGGraphGetCounter(OAGGraphRef graph, OAGGraphCounterQueryType query) {
         OAG::precondition_failure("invalidated graph");
     }
     OAG::Graph::Context& context = graph->context;
+    const OAG::Graph &data = context.get_graph();
     switch (query) {
         case OAGGraphCounterQueryTypeNodes:
-            return context.get_graph().get_counter_0();
+            return data.nodes;
         case OAGGraphCounterQueryTypeTransactions:
-            return context.get_graph().get_counter_1();
+            return data.transactions;
         case OAGGraphCounterQueryTypeUpdates:
-            return context.get_graph().get_counter_2();
+            return data.updates;
         case OAGGraphCounterQueryTypeChanges:
-            return context.get_graph().get_counter_3();
+            return data.changes;
         case OAGGraphCounterQueryTypeContextID:
-            return context.get_graph().get_counter_4();
+            return context.get_id();
         case OAGGraphCounterQueryTypeGraphID:
-            return context.get_graph().get_counter_5();
+            return data.id;
         case OAGGraphCounterQueryTypeContextThreadUpdating:
             return context.thread_is_updating();
         case OAGGraphCounterQueryTypeThreadUpdating:
-            return context.get_graph().thread_is_updating();
+            return data.thread_is_updating();
         case OAGGraphCounterQueryTypeContextNeedsUpdate:
-            return context.get_graph().get_counter_8();
+            return 0;
         case OAGGraphCounterQueryTypeNeedsUpdate:
-            return context.get_graph().get_counter_9();
+            return 0;
         case OAGGraphCounterQueryTypeMainThreadUpdates:
-            return context.get_graph().get_counter_10();
+            return data.mainThreadUpdates;
+        case OAGGraphCounterQueryTypeCreatedNodes:
+            return data.createdNodes;
+        case OAGGraphCounterQueryTypeSubgraphs:
+            return data.subgraphs;
+        case OAGGraphCounterQueryTypeCreatedSubgraphs:
+            return data.createdSubgraphs;
         default:
             return 0;
     }
