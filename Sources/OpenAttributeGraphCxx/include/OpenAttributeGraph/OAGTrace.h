@@ -6,6 +6,8 @@
 #define OAGTrace_h
 
 #include <OpenAttributeGraph/OAGBase.h>
+#include <OpenAttributeGraph/OAGComparison.h>
+#include <OpenAttributeGraph/OAGTypeID.h>
 #include <OpenAttributeGraph/OAGGraph.h>
 
 OAG_ASSUME_NONNULL_BEGIN
@@ -17,7 +19,11 @@ typedef OAG_ENUM(uint64_t, OAGTraceEvents) {
     OAGTraceEventsCompareFailed = 4,
 } OAG_SWIFT_NAME(TraceEvents);
 
+// Called: begin_trace, end_trace and destroy_graph. Never called: every other callback. There is no
+// OAGGraphPrepareTrace, so nothing replays what a graph already holds.
 typedef struct OAGTrace {
+    // The level. No callback beyond those it names is read, so the struct may end after them: 0 names those up to
+    // destroy_graph.
     OAGTraceEvents events;
 
     void (*_Nullable begin_trace)(void *_Nullable context, OAGGraphRef graph);

@@ -15,6 +15,8 @@ void OAGSubgraphsInvalidateContext(OAGUniqueID contextID);
 void OAGSubgraphsForgetGraph(OAGUniqueID contextID);
 // Implemented with the attributes (OAGAttribute.cpp).
 void OAGAttributesForgetGraph(OAGGraphRef graph, bool released);
+// Implemented with the traces (OAGGraphTracing.cpp).
+void OAGTracesCloseContext(OAGGraphRef graph);
 
 OAGGraphRef OAGGraphCreate() {
     return OAGGraphCreateShared(nullptr);
@@ -49,6 +51,7 @@ namespace {
 CFRuntimeClass &graph_type_id() {
     static auto dealloc = [](const void* ptr) {
         OAGGraphRef storage = (OAGGraphRef)ptr;
+        if (!storage->context.isInvalid()) OAGTracesCloseContext(storage);
         // Before any value is destroyed: a deinitializer may create an attribute in a subgraph that lives on.
         OAGSubgraphsForgetGraph(storage->context.get_id());
         // Also for an invalidated graph: values of attributes created in its subgraphs afterwards are kept for it.
@@ -133,6 +136,11 @@ OAGGraphContextRef OAGGraphGetGraphContext(OAGGraphRef graph) {
 }
 
 void OAGGraphInvalidate(OAGGraphRef graph) {
+    if (graph->context.isInvalid()) {
+        return;
+    }
+    OAGTracesCloseContext(graph);
+    // A trace callback may have invalidated the graph.
     if (graph->context.isInvalid()) {
         return;
     }
