@@ -61,7 +61,7 @@ private func counts(_ graph: Graph) -> String {
 @Suite(.enabled(if: compatibilityTestEnabled), .serialized)
 struct UpdateProbe {
     @Test
-    func g_releasedOwnerExisting() {
+    func g_looseOffset() {
         final class Box { var sub: Subgraph? }
         let graph = Graph()
         let sub = Subgraph(graph: graph)
@@ -71,21 +71,20 @@ struct UpdateProbe {
         let box = Box()
         box.sub = Subgraph(graph: graph)
         let childOwner = make(box.sub!, 0)
-        _ = rule().cachedValue(owner: childOwner.identifier)
-        let reader = make(sub, rule: {
-            box.sub!.invalidate()
-            box.sub = nil
-            probe("releasedOwnerExisting", "start \(counts(graph))")
-            let value = rule().cachedValue(owner: childOwner.identifier)
-            probe("releasedOwnerExisting.inside", "\(value) runs=\(log.runs) \(counts(graph))")
-            return value
-        })
-        probe("releasedOwnerExisting.after", "\(reader.value) runs=\(log.runs) \(counts(graph))")
+        let saved = Subgraph.current
+        Subgraph.current = nil
+        probe("looseOffset", "start current=\(Subgraph.current == nil ? "nil" : "set")")
+        let part = childOwner.unsafeOffset(at: 0, as: Int.self)
+        probe("looseOffset.offset", counts(graph))
+        probe("looseOffset.first", "\(rule().cachedValue(owner: part.identifier)) runs=\(log.runs) \(counts(graph))")
+        probe("looseOffset.source", "\(rule().cachedValue(owner: childOwner.identifier)) runs=\(log.runs)")
+        probe("looseOffset.other", "\(rule().cachedValue(owner: source.identifier)) runs=\(log.runs)")
+        Subgraph.current = saved
         withExtendedLifetime(graph) {}
     }
 
     @Test
-    func g_releasedOwnerNew() {
+    func g_looseOffsetGone() {
         final class Box { var sub: Subgraph? }
         let graph = Graph()
         let sub = Subgraph(graph: graph)
@@ -95,51 +94,15 @@ struct UpdateProbe {
         let box = Box()
         box.sub = Subgraph(graph: graph)
         let childOwner = make(box.sub!, 0)
-        let reader = make(sub, rule: {
-            box.sub!.invalidate()
-            box.sub = nil
-            probe("releasedOwnerNew", "start \(counts(graph))")
-            let value = rule().cachedValue(owner: childOwner.identifier)
-            probe("releasedOwnerNew.inside", "\(value) runs=\(log.runs) \(counts(graph))")
-            return value
-        })
-        probe("releasedOwnerNew.after", "\(reader.value) runs=\(log.runs) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_liveOffsetOfDestroyedSource() {
-        final class Box { var sub: Subgraph? }
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        let box = Box()
-        box.sub = Subgraph(graph: graph)
-        let childOwner = make(box.sub!, 0)
-        let part = sub.apply { childOwner.unsafeOffset(at: 0, as: Int.self) }
+        let saved = Subgraph.current
+        Subgraph.current = nil
+        probe("looseOffsetGone", "start current=\(Subgraph.current == nil ? "nil" : "set")")
+        let part = childOwner.unsafeOffset(at: 0, as: Int.self)
+        probe("looseOffsetGone.offset", counts(graph))
         box.sub!.invalidate()
-        probe("liveOffset", "start")
-        probe("liveOffset", "\(rule().cachedValue(owner: part.identifier)) \(counts(graph))")
-        withExtendedLifetime(graph) {}
-    }
-
-    @Test
-    func g_liveOffsetPlace() {
-        final class Box { var sub: Subgraph? }
-        let graph = Graph()
-        let sub = Subgraph(graph: graph)
-        let log = Log()
-        let source = make(sub, 1)
-        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        let box = Box()
-        box.sub = Subgraph(graph: graph)
-        let childOwner = make(box.sub!, 0)
-        let part = sub.apply { childOwner.unsafeOffset(at: 0, as: Int.self) }
-        probe("offsetPlace.first", "\(rule().cachedValue(owner: part.identifier)) runs=\(log.runs)")
-        probe("offsetPlace.source", "\(rule().cachedValue(owner: childOwner.identifier)) runs=\(log.runs)")
-        probe("offsetPlace.own", "\(rule().cachedValue(owner: source.identifier)) runs=\(log.runs)")
+        probe("looseOffsetGone.invalidated", counts(graph))
+        probe("looseOffsetGone", "\(rule().cachedValue(owner: part.identifier)) runs=\(log.runs)")
+        Subgraph.current = saved
         withExtendedLifetime(graph) {}
     }
 }
