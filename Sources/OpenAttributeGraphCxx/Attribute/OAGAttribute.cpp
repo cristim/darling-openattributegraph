@@ -40,8 +40,8 @@ OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph, OAG::Graph **data);
 
 namespace {
 thread_local OAGAttribute updatingAttribute = OAGAttributeNil;
-// The rule being updated was evaluated before and is evaluated again, or its body was mutated before this run.
-thread_local bool updatingAttributeWasStale = false;
+// The body of the rule being updated was mutated with invalidation before this run.
+thread_local bool updatingRunModified = false;
 // The current subgraph when that evaluation started, only ever compared; null inside Subgraph.apply.
 thread_local const void *updatingSubgraph = nullptr;
 // `updatingAttribute` is only that of an OAGGraphWithUpdate callback: no rule is running.
@@ -130,11 +130,9 @@ extern "C" void *OAGGraphExchangeThreadUses(void *uses) {
     return std::exchange(activeUses, static_cast<ThreadUses *>(uses));
 }
 
-// True while a rule with a value runs again because an input changed, and, as on macOS, after an invalidating mutation
-// of its body. Rules read it (with `changed` and `hasValue`) to decide whether to redo their work, including work that
-// depends on state the graph does not see, such as the boxes of dynamic properties.
+// As on macOS, a changed input does not count, nor does a mutation that the run itself makes.
 bool OAGGraphCurrentAttributeWasModified(void) {
-    return updatingAttributeWasStale;
+    return updatingRunModified;
 }
 
 namespace {
@@ -267,8 +265,8 @@ struct StoredAttribute {
     bool observersMarked = false;
     // The graph that counts this attribute, null for offset and indirect ones. It outlives `graph`.
     OAG::Graph *data = nullptr;
-    // While `updating`: it had a value when the evaluation started.
-    bool wasStale = false;
+    // While `updating`: `selfModified` as the run started.
+    bool runModified = false;
     // The latest run was cancelled and nothing invalidated the rule since: it runs again only if an input changed.
     bool cancelled = false;
     // The inputs of the rule are being brought up to date before it runs. It cannot be entered again, but it is not
@@ -1847,18 +1845,18 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
             needsUpdate = entry != nullptr && !entry->hasValue;
             continue;
         }
-        const bool wasStale = entry->hasValue;
-        const bool modified = wasStale || entry->selfModified;
-        entry->wasStale = modified;
+        const bool rerun = entry->hasValue;
+        const bool modified = entry->selfModified;
+        entry->runModified = modified;
         entry->updating = true;
         entry->previousUpdate = entry->update;
         entry->update = ++updateCount;
         entry->needsEvaluation = false;
         pthread_mutex_unlock(&attributeLock);
         const OAGAttribute previous = updatingAttribute;
-        const bool previousWasStale = updatingAttributeWasStale;
+        const bool previousModified = updatingRunModified;
         updatingAttribute = attribute;
-        updatingAttributeWasStale = modified;
+        updatingRunModified = modified;
         const void *previousSubgraph = updatingSubgraph;
         updatingSubgraph = OAGSubgraphGetCurrent();
         const bool previousCallbackOnly = std::exchange(updatingCallbackOnly, false);
@@ -1867,7 +1865,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
             OAG::Graph::UpdateScope scope(entry->data, entry->graph);
             scope.catches_cancel = true;
             if (entry->data != nullptr) {
-                if (!(uncountedRerun && wasStale)) ++entry->data->updates;
+                if (!(uncountedRerun && rerun)) ++entry->data->updates;
                 if (entry->graph != nullptr && OAGSwiftMainThreadHandlerGraph() == entry->graph &&
                     (OAGSwiftRuleFlags(entry->ruleIndex) & OAGAttributeTypeFlagsMainThread) != 0) {
                     ++entry->data->mainThreadUpdates;
@@ -1879,7 +1877,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         // A rule that this one runs for is cancelled too.
         if (bool *outer = cancelled ? OAG::Graph::cancel_flag() : nullptr) *outer = true;
         updatingAttribute = previous;
-        updatingAttributeWasStale = previousWasStale;
+        updatingRunModified = previousModified;
         updatingSubgraph = previousSubgraph;
         updatingCallbackOnly = previousCallbackOnly;
         pthread_mutex_lock(&attributeLock);
@@ -2342,7 +2340,7 @@ void OAGGraphWithUpdate(
     // Keeps the attribute, and what the callback invalidates, until the callback returns.
     const OAG::AttributeUse use;
     const OAGAttribute previous = updatingAttribute;
-    const bool previousWasStale = updatingAttributeWasStale;
+    const bool previousModified = updatingRunModified;
     // The callback reads and outputs as the attribute. What it creates belongs to the current subgraph, and to the
     // attribute only if that is a running rule (see adopt_locked).
     updatingAttribute = attribute;
@@ -2352,7 +2350,7 @@ void OAGGraphWithUpdate(
     const auto *entry = resolve_locked(attribute);
     OAG::Graph *data = entry != nullptr ? entry->data : nullptr;
     const OAGGraphRef graph = entry != nullptr ? entry->graph : nullptr;
-    updatingAttributeWasStale = entry != nullptr && entry->updating && entry->wasStale;
+    updatingRunModified = entry != nullptr && entry->updating && entry->runModified;
     // The attribute itself, and its source, whose graph may differ.
     if (entry != nullptr) hold_locked(entry->queue);
     if (const auto *itself = findAttribute(attribute)) hold_locked(itself->queue);
@@ -2364,7 +2362,7 @@ void OAGGraphWithUpdate(
         callback(context);
     }
     updatingAttribute = previous;
-    updatingAttributeWasStale = previousWasStale;
+    updatingRunModified = previousModified;
     updatingCallbackOnly = previousCallbackOnly;
 }
 

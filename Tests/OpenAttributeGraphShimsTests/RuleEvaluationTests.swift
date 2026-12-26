@@ -227,7 +227,7 @@ struct RuleEvaluationTests {
     }
 
     @Test
-    func currentWasModifiedIsSetWhenAnEvaluatedRuleIsStale() {
+    func currentWasModifiedIsSetOnlyAfterTheBodyWasMutated() {
         let graph = Graph()
         let subgraph = Subgraph(graph: graph)
         subgraph.apply {
@@ -238,9 +238,12 @@ struct RuleEvaluationTests {
             #expect(rule.value == 1)
             source.value = 2
             #expect(rule.value == 2)
+            rule.identifier.mutateBody(as: WasModifiedRule.self, invalidating: true) { _ in }
+            #expect(rule.value == 2)
+            source.value = 3
+            #expect(rule.value == 3)
 
-            // The first evaluation has no earlier value to be stale; the one after the input changed does.
-            #expect(log.wasModified == [false, true])
+            #expect(log.wasModified == [false, false, true, false])
         }
     }
 

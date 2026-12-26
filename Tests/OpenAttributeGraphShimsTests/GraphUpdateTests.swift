@@ -397,7 +397,7 @@ struct GraphUpdateTests {
                 }
                 return 0
             })
-            source.value = 2
+            outer.identifier.mutateBody(as: OuterRule.self, invalidating: true) { _ in }
             _ = outer.value
             #expect(modified == [true])
         }
