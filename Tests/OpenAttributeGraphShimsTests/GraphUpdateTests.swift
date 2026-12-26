@@ -389,17 +389,15 @@ struct GraphUpdateTests {
             let source = Attribute(value: 1)
             let outer = Attribute(OuterRule(source: source, log: log))
             var modified: [Bool] = []
+            _ = outer.value
+            // Only now: an input that the outer rule already had would run before it.
             log.inner = Attribute(BodyRule {
-                if log.runs > 1 {
-                    AnyRuleContext(attribute: outer.identifier).update {
-                        modified.append(AnyAttribute.currentWasModified)
-                    }
+                AnyRuleContext(attribute: outer.identifier).update {
+                    modified.append(AnyAttribute.currentWasModified)
                 }
                 return 0
             })
-            _ = outer.value
             source.value = 2
-            log.inner?.invalidateValue()
             _ = outer.value
             #expect(modified == [true])
         }

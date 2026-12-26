@@ -228,23 +228,6 @@ private enum Change: CaseIterable {
     case assignmentInAnUpdate
 }
 
-/// Reads `input` only in its first run and while `trigger` is as in the run before, and keeps what it got.
-private struct GatedRule: StatefulRule {
-    typealias Value = Int
-
-    @Attribute var trigger: Int
-    let input: Attribute<Int>
-    var last: Int?
-    var kept = 0
-
-    mutating func updateValue() {
-        let current = trigger
-        if !hasValue || current == last { kept = input.value }
-        last = current
-        value = kept * 100 + current
-    }
-}
-
 /// Counts the runs in which it was told of a change besides that of its trigger.
 private struct ResetRule: StatefulRule {
     typealias Value = Int
@@ -425,13 +408,20 @@ struct ReadRecorderTests {
             let source = Attribute(value: 1)
             let trigger = Attribute(value: 1)
             let input = Attribute(BodyRule { source.value })
-            let rule = Attribute(GatedRule(trigger: trigger, input: input))
+            var kept = 0
+            var skips = false
+            let rule = Attribute(BodyRule {
+                let current = trigger.value
+                // Stale only from here on: a stale input would run before the rule.
+                if skips { source.value = 2 } else { kept = input.value }
+                return kept * 100 + current
+            })
             #expect(rule.value == 101)
 
-            // The rule keeps the old input while the input is stale, and reads it again in its next run.
+            skips = true
             trigger.value = 2
-            source.value = 2
             #expect(rule.value == 102)
+            skips = false
             #expect(input.value == 2)
             #expect(rule.value == 202)
         }
@@ -718,8 +708,10 @@ struct ReadRecorderTests {
     func aRecordThatMovesOntoALaterReadKeepsIt() {
         let graph = Graph()
         Subgraph(graph: graph).apply {
-            let log = Log()
-            let switches = Switches()
+            enum Step { case reads, readsWhileItTurnsBack, setsSource, skips }
+
+            var step = Step.reads
+            var runs = 0
             let source = Attribute(value: 1)
             let trigger = Attribute(value: 1)
             let first = Attribute(value: 7)
@@ -732,29 +724,41 @@ struct ReadRecorderTests {
             })
             var kept = 0
             let rule = Attribute(BodyRule {
-                log.owner += 1
+                runs += 1
                 _ = trigger.value
-                if switches.reads { kept = indirect.value }
+                switch step {
+                case .reads:
+                    kept = indirect.value
+                case .readsWhileItTurnsBack:
+                    // Stale only from here on: a stale input would run before the rule.
+                    second.invalidateValue()
+                    turnsBack = true
+                    kept = indirect.value
+                    turnsBack = false
+                case .setsSource:
+                    source.value = 2
+                case .skips:
+                    break
+                }
                 return kept
             })
             #expect(rule.value == 7)
 
             indirect.identifier.source = second.identifier
-            turnsBack = true
+            step = .readsWhileItTurnsBack
             #expect(rule.value == 1)
-            turnsBack = false
             #expect(indirect.identifier.source == first.identifier)
 
             indirect.identifier.source = second.identifier
-            switches.reads = false
-            source.value = 2
+            step = .setsSource
             trigger.value = 2
             #expect(rule.value == 1)
-            let runs = log.owner
+            let before = runs
 
+            step = .skips
             #expect(second.value == 2)
             _ = rule.value
-            #expect(log.owner == runs + 1)
+            #expect(runs == before + 1)
         }
         withExtendedLifetime(graph) {}
     }
