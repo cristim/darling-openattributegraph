@@ -394,4 +394,134 @@ struct UpdateProbe {
         sub.invalidate()
         probe("f.noCurrent.destroyed", log.events.count)
     }
+
+    @Test
+    func g_set_outside() {
+        for target in ProbeTarget.allCases {
+            let log = Log()
+            let first = Graph()
+            let shared = Graph(shared: first)
+            let other = Graph()
+            first.onInvalidation { _ in log.events.append("first") }
+            shared.onInvalidation { _ in log.events.append("shared") }
+            other.onInvalidation { _ in log.events.append("other") }
+            let subgraphs = [Subgraph(graph: first), Subgraph(graph: shared), Subgraph(graph: other)]
+            let index = ProbeTarget.allCases.firstIndex(of: target)!
+            let source = make(subgraphs[index], 1)
+            let rule = make(subgraphs[index], rule: { source.value })
+            rule.flags = .init(rawValue: 1)
+            _ = rule.value
+            log.events = []
+            probe("g.set.\(target).outside", "start")
+            run(.outside, in: subgraphs[0]) { source.value = 2 }
+            probe("g.set.\(target).outside", "callbacks=\(log.take()) state=\(rule.identifier.valueState.rawValue)")
+            source.value = 3
+            probe("g.set.\(target).outside.secondSetOutside", "callbacks=\(log.take())")
+        }
+    }
+
+    @Test
+    func g_set_inUpdate() {
+        for target in ProbeTarget.allCases {
+            let log = Log()
+            let first = Graph()
+            let shared = Graph(shared: first)
+            let other = Graph()
+            first.onInvalidation { _ in log.events.append("first") }
+            shared.onInvalidation { _ in log.events.append("shared") }
+            other.onInvalidation { _ in log.events.append("other") }
+            let subgraphs = [Subgraph(graph: first), Subgraph(graph: shared), Subgraph(graph: other)]
+            let index = ProbeTarget.allCases.firstIndex(of: target)!
+            let source = make(subgraphs[index], 1)
+            let rule = make(subgraphs[index], rule: { source.value })
+            rule.flags = .init(rawValue: 1)
+            _ = rule.value
+            log.events = []
+            probe("g.set.\(target).inUpdate", "start")
+            run(.inUpdate, in: subgraphs[0]) { source.value = 2 }
+            probe("g.set.\(target).inUpdate", "callbacks=\(log.take()) state=\(rule.identifier.valueState.rawValue)")
+            source.value = 3
+            probe("g.set.\(target).inUpdate.secondSetOutside", "callbacks=\(log.take())")
+        }
+    }
+
+    @Test
+    func g_set_inRule() {
+        for target in ProbeTarget.allCases {
+            let log = Log()
+            let first = Graph()
+            let shared = Graph(shared: first)
+            let other = Graph()
+            first.onInvalidation { _ in log.events.append("first") }
+            shared.onInvalidation { _ in log.events.append("shared") }
+            other.onInvalidation { _ in log.events.append("other") }
+            let subgraphs = [Subgraph(graph: first), Subgraph(graph: shared), Subgraph(graph: other)]
+            let index = ProbeTarget.allCases.firstIndex(of: target)!
+            let source = make(subgraphs[index], 1)
+            let rule = make(subgraphs[index], rule: { source.value })
+            rule.flags = .init(rawValue: 1)
+            _ = rule.value
+            log.events = []
+            probe("g.set.\(target).inRule", "start")
+            run(.inRule, in: subgraphs[0]) { source.value = 2 }
+            probe("g.set.\(target).inRule", "callbacks=\(log.take()) state=\(rule.identifier.valueState.rawValue)")
+            source.value = 3
+            probe("g.set.\(target).inRule.secondSetOutside", "callbacks=\(log.take())")
+        }
+    }
+
+    @Test
+    func g_requestSurvivesOtherContext() {
+        let log = Log()
+        let a = Graph()
+        let b = Graph(shared: a)
+        a.onUpdate { log.events.append("A") }
+        b.onUpdate { log.events.append("B") }
+        let subA = Subgraph(graph: a)
+        let subB = Subgraph(graph: b)
+        let ruleA = make(subA, rule: { 0 })
+        let sourceB = make(subB, 1)
+        let ruleB = make(subB, rule: { sourceB.value })
+        ruleB.flags = .init(rawValue: 1)
+        _ = (ruleA.value, ruleB.value)
+        func step(_ name: String, _ body: () -> Void) {
+            body()
+            probe("g.other.\(name)", "callbacks=\(log.take()) \(flags(a, b))")
+        }
+        step("requestA") { a.setNeedsUpdate() }
+        step("readB") { _ = ruleB.value }
+        step("cleanSubgraphUpdateA") { subA.update(flags: .init(rawValue: 1)) }
+        step("setB") { sourceB.value = 2 }
+        step("dirtySubgraphUpdateB") { subB.update(flags: .init(rawValue: 1)) }
+        step("readA") { _ = ruleA.value }
+    }
+
+    @Test
+    func g_invalidateOtherGraphInUpdate() {
+        let first = Graph()
+        let other = Graph()
+        let sub = Subgraph(graph: first)
+        let rule = make(Subgraph(graph: other), rule: { 0 })
+        _ = rule.value
+        probe("g.allOtherInUpdate", "start")
+        run(.inUpdate, in: sub) { other.invalidateAllValues() }
+        probe("g.allOtherInUpdate", "state=\(rule.identifier.valueState.rawValue)")
+    }
+
+    @Test
+    func g_deferSharedInvalidateInRule() {
+        let log = Log()
+        let graph = Graph()
+        let sub = Subgraph(graph: graph)
+        let doomed = Subgraph(graph: graph)
+        observed(doomed, log)
+        _ = make(sub, rule: {
+            let was = graph.beginDeferringSubgraphInvalidation()
+            doomed.invalidate()
+            graph.endDeferringSubgraphInvalidation(wasDeferring: was)
+            probe("g.deferInRule", "was=\(was) destroyed=\(log.events.count)")
+            return 0
+        }).value
+        probe("g.deferInRule.after", log.events.count)
+    }
 }
