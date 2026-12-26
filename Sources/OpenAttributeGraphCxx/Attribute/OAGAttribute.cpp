@@ -727,116 +727,121 @@ bool is_pending_in_graph_locked(const void *graph) {
     return false;
 }
 
+// Called with attributeLock held, which is released while Swift code runs (_destroySelf and deinitializers). Destroys
+// what is due, or only calls destroy() and leaves the rest for the next round. Entries are only removed here, by one
+// thread at a time, so the pointers stay valid while the lock is released.
+void destroy_round_locked() {
+    std::vector<StoredAttribute *> batch;
+    // All bodies first, while the values of the invalidated attributes can still be read. One never evaluated cannot
+    // be read once its own destroy() has run.
+    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+        if (!is_due_locked(entry) || entry->selfDestroyed || entry->body == nullptr) continue;
+        batch.push_back(entry);
+    }
+    if (!batch.empty()) {
+        for (auto *entry : batch) {
+            // Set just before the call: until then another destroy() may still evaluate this body.
+            entry->selfDestroyed = true;
+            pthread_mutex_unlock(&attributeLock);
+            OAGSwiftDestroyBody(entry->ruleIndex, entry->body);
+            pthread_mutex_lock(&attributeLock);
+        }
+        return;
+    }
+    destructionPending = false;
+    // An indirect attribute that outlives its source reads its original one again, as a detached one does, unless
+    // that one reads through it by now: then it stays on the destroyed source.
+    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+        if (entry->defaultSource == OAGAttributeNil || entry->subgraphInvalid) continue;
+        auto *source = findAttribute(entry->parent);
+        if (source != nullptr && is_due_locked(source) &&
+            !reads_through_locked(entry->defaultSource, entry->id)) {
+            set_source_locked(entry, entry->defaultSource);
+        }
+    }
+    // A destroyed offset or indirect attribute still reads through to its source. Done while all are findable.
+    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+        if (!is_due_locked(entry) || entry->parent == OAGAttributeNil) continue;
+        if (const auto graph = source_graph_locked(entry->id)) {
+            const uint64_t size = entry->defaultSource != OAGAttributeNil ? kWhole : entry->size;
+            leftValues.emplace(entry->id, LeftValue{{}, *graph, entry->parent, entry->offset, size,
+                                                    entry->defaultSource != OAGAttributeNil,
+                                                    deferral_locked(entry->id)});
+        }
+    }
+    std::unordered_set<OAGAttribute> removed;
+    for (auto **cursor = &attributes; *cursor != nullptr;) {
+        auto *entry = *cursor;
+        if (!is_due_locked(entry)) {
+            cursor = &entry->next;
+            continue;
+        }
+        *cursor = entry->next;
+        attributeTable[static_cast<size_t>(entry->id) / kAttributeIDStride] = nullptr;
+        uncache_locked(entry);
+        removed.insert(entry->id);
+        batch.push_back(entry);
+    }
+    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+        for (auto **cursor = &entry->observers; *cursor != nullptr;) {
+            auto *observer = *cursor;
+            if (removed.count(observer->owner) == 0) {
+                // Not readAs: one record stands for every way a member was read, through surviving offsets too.
+                if (removed.count(observer->key.attribute) == 0) {
+                    cursor = &observer->next;
+                    continue;
+                }
+                // A destroyed indirect attribute still reads this one: the record now names what that does.
+                if (find_left_link(observer->key.attribute) != nullptr &&
+                    record_holder_locked(observer->key.attribute) == entry) {
+                    const ReadKey key = read_key(observer->readAs);
+                    auto *other = entry->observers;
+                    while (other != nullptr &&
+                           (other == observer || other->owner != observer->owner || !(other->key == key))) {
+                        other = other->next;
+                    }
+                    if (other == nullptr) {
+                        observer->key = key;
+                        cursor = &observer->next;
+                        continue;
+                    }
+                    merge_record(*other, *observer);
+                }
+            }
+            *cursor = observer->next;
+            forget_input_locked(observer);
+            delete observer;
+        }
+    }
+    for (auto *entry : batch) {
+        while (entry->observers != nullptr) {
+            auto *observer = entry->observers;
+            entry->observers = observer->next;
+            forget_input_locked(observer);
+            keep_on_holder_locked(observer);
+        }
+        // SwiftUI reads old rules after their subgraph is gone, so the last value stays readable.
+        if (entry->hasValue && !entry->graphDestroyed) {
+            leftValues.emplace(entry->id, LeftValue{{entry->type, entry->storage}, entry->graph});
+            entry->storage = nullptr;
+            entry->hasValue = false;
+        }
+    }
+    pthread_mutex_unlock(&attributeLock);
+    for (auto *entry : batch) destroy_attribute(entry);
+    pthread_mutex_lock(&attributeLock);
+}
+
 // Called with attributeLock held, which is released while Swift code runs (_destroySelf and deinitializers). That
 // code may invalidate more subgraphs; they are picked up here, and `destroyingAttributes` keeps it from re-entering.
-// Entries are only removed here, so the pointers stay valid while the lock is released.
 void destroy_invalidated_locked(OAGAttribute keep, const void *handlerGraph = nullptr) {
     if (destroyingAttributes) return;
     destroyingAttributes = true;
-    std::vector<StoredAttribute *> batch;
     // `keep` is checked every round: destroy() and deinitializers may invalidate what it reads through.
     // With `handlerGraph`, stops before a round while attributes of that graph wait: they are for its handler.
     while (attributeUses == 0 && destructionPending && !is_invalidated_locked(keep) &&
            !(handlerGraph != nullptr && is_pending_in_graph_locked(handlerGraph))) {
-        batch.clear();
-        // All bodies first, while the values of the invalidated attributes can still be read. One never evaluated cannot
-        // be read once its own destroy() has run.
-        for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-            if (!is_due_locked(entry) || entry->selfDestroyed || entry->body == nullptr) continue;
-            batch.push_back(entry);
-        }
-        if (!batch.empty()) {
-            for (auto *entry : batch) {
-                // Set just before the call: until then another destroy() may still evaluate this body.
-                entry->selfDestroyed = true;
-                pthread_mutex_unlock(&attributeLock);
-                OAGSwiftDestroyBody(entry->ruleIndex, entry->body);
-                pthread_mutex_lock(&attributeLock);
-            }
-            continue;
-        }
-        destructionPending = false;
-        // An indirect attribute that outlives its source reads its original one again, as a detached one does, unless
-        // that one reads through it by now: then it stays on the destroyed source.
-        for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-            if (entry->defaultSource == OAGAttributeNil || entry->subgraphInvalid) continue;
-            auto *source = findAttribute(entry->parent);
-            if (source != nullptr && is_due_locked(source) &&
-                !reads_through_locked(entry->defaultSource, entry->id)) {
-                set_source_locked(entry, entry->defaultSource);
-            }
-        }
-        // A destroyed offset or indirect attribute still reads through to its source. Done while all are findable.
-        for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-            if (!is_due_locked(entry) || entry->parent == OAGAttributeNil) continue;
-            if (const auto graph = source_graph_locked(entry->id)) {
-                const uint64_t size = entry->defaultSource != OAGAttributeNil ? kWhole : entry->size;
-                leftValues.emplace(entry->id, LeftValue{{}, *graph, entry->parent, entry->offset, size,
-                                                        entry->defaultSource != OAGAttributeNil,
-                                                        deferral_locked(entry->id)});
-            }
-        }
-        std::unordered_set<OAGAttribute> removed;
-        for (auto **cursor = &attributes; *cursor != nullptr;) {
-            auto *entry = *cursor;
-            if (!is_due_locked(entry)) {
-                cursor = &entry->next;
-                continue;
-            }
-            *cursor = entry->next;
-            attributeTable[static_cast<size_t>(entry->id) / kAttributeIDStride] = nullptr;
-            uncache_locked(entry);
-            removed.insert(entry->id);
-            batch.push_back(entry);
-        }
-        for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-            for (auto **cursor = &entry->observers; *cursor != nullptr;) {
-                auto *observer = *cursor;
-                if (removed.count(observer->owner) == 0) {
-                    // Not readAs: one record stands for every way a member was read, through surviving offsets too.
-                    if (removed.count(observer->key.attribute) == 0) {
-                        cursor = &observer->next;
-                        continue;
-                    }
-                    // A destroyed indirect attribute still reads this one: the record now names what that does.
-                    if (find_left_link(observer->key.attribute) != nullptr &&
-                        record_holder_locked(observer->key.attribute) == entry) {
-                        const ReadKey key = read_key(observer->readAs);
-                        auto *other = entry->observers;
-                        while (other != nullptr &&
-                               (other == observer || other->owner != observer->owner || !(other->key == key))) {
-                            other = other->next;
-                        }
-                        if (other == nullptr) {
-                            observer->key = key;
-                            cursor = &observer->next;
-                            continue;
-                        }
-                        merge_record(*other, *observer);
-                    }
-                }
-                *cursor = observer->next;
-                forget_input_locked(observer);
-                delete observer;
-            }
-        }
-        for (auto *entry : batch) {
-            while (entry->observers != nullptr) {
-                auto *observer = entry->observers;
-                entry->observers = observer->next;
-                forget_input_locked(observer);
-                keep_on_holder_locked(observer);
-            }
-            // SwiftUI reads old rules after their subgraph is gone, so the last value stays readable.
-            if (entry->hasValue && !entry->graphDestroyed) {
-                leftValues.emplace(entry->id, LeftValue{{entry->type, entry->storage}, entry->graph});
-                entry->storage = nullptr;
-                entry->hasValue = false;
-            }
-        }
-        pthread_mutex_unlock(&attributeLock);
-        for (auto *entry : batch) destroy_attribute(entry);
-        pthread_mutex_lock(&attributeLock);
+        destroy_round_locked();
     }
     destroyingAttributes = false;
 }
