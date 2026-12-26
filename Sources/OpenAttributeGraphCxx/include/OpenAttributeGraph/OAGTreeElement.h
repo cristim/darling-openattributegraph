@@ -16,6 +16,7 @@ OAG_IMPLICIT_BRIDGING_ENABLED
 // A handle of a record in the tree of a subgraph (OAGSubgraphGetTreeRoot). It is a number, never reused and never
 // dereferenced: once its record is gone it reads as an empty one, where Apple's framework leaves it dangling.
 typedef const struct OAGTreeElementStorage * OAGTreeElement OAG_SWIFT_STRUCT OAG_SWIFT_NAME(TreeElement);
+typedef const struct OAGTreeValueStorage * OAGTreeValue OAG_SWIFT_STRUCT OAG_SWIFT_NAME(TreeValue);
 
 // Lists the children there were when it was made, the newest first.
 typedef struct {
@@ -24,6 +25,12 @@ typedef struct {
     // Unused: the struct is larger than 16 bytes, so that it is returned through memory as on macOS.
     uint64_t reserved;
 } OAGTreeElementChildIterator OAG_SWIFT_NAME(TreeElementChildIterator);
+
+// The same for values.
+typedef struct {
+    OAGTreeElement _Nullable element;
+    uintptr_t remaining;
+} OAGTreeElementValueIterator OAG_SWIFT_NAME(TreeElementValueIterator);
 
 OAG_EXTERN_C_BEGIN
 
@@ -56,6 +63,31 @@ _Nullable OAGTreeElement OAGTreeElementGetNextChild(OAGTreeElementChildIterator 
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 _Nullable OAGTreeElement OAGTreeElementGetNextChild2(OAGTreeElementChildIterator *iterator) OAG_SWIFT_NAME(OAGTreeElementChildIterator._nextLocal(self:));
+
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+OAGTreeElementValueIterator OAGTreeElementMakeValueIterator(OAGTreeElement element) OAG_SWIFT_NAME(getter:OAGTreeElement.values(self:));
+
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+_Nullable OAGTreeValue OAGTreeElementGetNextValue(OAGTreeElementValueIterator *iterator) OAG_SWIFT_NAME(OAGTreeElementValueIterator.next(self:));
+
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+_Nullable OAGTypeID OAGTreeValueGetType(OAGTreeValue value) OAG_SWIFT_NAME(getter:OAGTreeValue.type(self:));
+
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+OAGAttribute OAGTreeValueGetValue(OAGTreeValue value) OAG_SWIFT_NAME(getter:OAGTreeValue.value(self:));
+
+// A copy of the key, which lives as long as the record.
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+const char * _Nullable OAGTreeValueGetKey(OAGTreeValue value) OAG_SWIFT_NAME(getter:OAGTreeValue.key(self:));
+
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+uint32_t OAGTreeValueGetFlags(OAGTreeValue value) OAG_SWIFT_NAME(getter:OAGTreeValue.flags(self:));
 
 OAG_EXTERN_C_END
 

@@ -26,3 +26,4 @@ extension TreeElement {
 }
 
 extension TreeElementChildIterator: @retroactive Sequence, @retroactive IteratorProtocol {}
+extension TreeElementValueIterator: @retroactive Sequence, @retroactive IteratorProtocol {}

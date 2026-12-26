@@ -572,10 +572,7 @@ void OAGSubgraphBeginTreeElement(OAGAttribute attribute, OAGTypeID type, uint32_
 }
 
 void OAGSubgraphAddTreeValue(OAGAttribute attribute, OAGTypeID type, const char * key, uint32_t flags) {
-    OAG::Subgraph * subgraph = OAG::Subgraph::get_current();
-    if (subgraph) {
-        subgraph->add_tree_value(attribute, reinterpret_cast<OAG::swift::metadata const*>(type), key, flags);
-    }
+    OAGTreeAddElementValue(OAGSubgraphGetCurrent(), attribute, type, key, flags);
 }
 
 void OAGSubgraphEndTreeElement(OAGAttribute attribute) {

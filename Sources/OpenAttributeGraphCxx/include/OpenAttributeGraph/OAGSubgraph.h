@@ -145,7 +145,7 @@ void OAGSubgraphBeginTreeElement(OAGAttribute attribute, OAGTypeID type, uint32_
 
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
-void OAGSubgraphAddTreeValue(OAGAttribute attribute, OAGTypeID type, const char * key, uint32_t flags);
+void OAGSubgraphAddTreeValue(OAGAttribute attribute, OAGTypeID type, const char * _Nullable key, uint32_t flags);
 
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT

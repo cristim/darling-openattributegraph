@@ -14,6 +14,9 @@
 // A new element below the current one, which it replaces.
 void OAGTreeBeginElement(OAGSubgraphRef subgraph, bool mayCreate, OAGAttribute value, OAGTypeID _Nullable type, uint32_t flags);
 void OAGTreeEndElement(OAGSubgraphRef subgraph);
+// Added to the current element, if the subgraph has one.
+void OAGTreeAddElementValue(OAGSubgraphRef subgraph, OAGAttribute value, OAGTypeID _Nullable type,
+                            const char *_Nullable key, uint32_t flags);
 OAGTreeElement _Nullable OAGTreeGetRoot(OAGSubgraphRef subgraph);
 // The record of the tree of the subgraph, 0 if it has none.
 uint64_t OAGTreeGetRecord(OAGSubgraphRef subgraph);

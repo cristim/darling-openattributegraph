@@ -190,6 +190,7 @@ struct TreeElementTests {
                 #expect(later.next()?.flags == 2)
                 #expect(later.next()?.flags == 1)
                 #expect(later.next() == nil)
+                #expect(later.next() == nil)
                 #expect(flags(root.children) == [3, 2, 1])
                 Subgraph.endTreeElement(value: value)
 
@@ -198,6 +199,51 @@ struct TreeElementTests {
                 subgraph.invalidate()
                 #expect(flags(kept) == [])
                 #expect(flags(root.children) == [])
+            }
+            withExtendedLifetime((graph, subgraph)) {}
+        }
+    }
+
+    @Test
+    func valuesAreListedNewestFirstWithACopyOfTheKey() async {
+        await #expect(processExitsWith: .success) {
+            let (graph, subgraph) = makeRecordedSubgraph()
+            subgraph.apply {
+                let value = Attribute(value: 1)
+                let text = Attribute(value: "")
+                // Outside any element begun here: on the one the subgraph started with.
+                Subgraph.addTreeValue(value, forKey: "outside", flags: 0)
+                let top = subgraph.treeRoot!
+                Subgraph.beginTreeElement(value: value, flags: 0)
+                let element = subgraph.treeRoot!
+                let key = strdup("key")!
+                Subgraph.addTreeValue(value, forKey: key, flags: 0xffff_fff2)
+                key.pointee = CChar(UInt8(ascii: "X"))
+                free(key)
+                Subgraph.addTreeValue(text, forKey: "", flags: 1)
+                // GUESS: a later value is not listed.
+                var later = element.values
+                Subgraph.addTreeValue(text, forKey: "", flags: 1)
+                __OAGSubgraphAddTreeValue(.nil, Metadata(Int.self), nil, 2)
+
+                let values = Array(element.values)
+                #expect(values.map(\.flags) == [2, 1, 1, 0xffff_fff2])
+                #expect(values.map { $0.key.map { String(cString: $0) } } == [nil, "", "", "key"])
+                #expect(values.map(\.value) == [.nil, text.identifier, text.identifier, value.identifier])
+                #expect(values.last?.type == Metadata(Int.self))
+                #expect(values.dropFirst().first?.type == Metadata(String.self))
+                #expect(Array(top.values).map(\.flags) == [0])
+                #expect(later.next()?.flags == 1)
+                #expect(later.next()?.flags == 0xffff_fff2)
+                #expect(later.next() == nil)
+                #expect(later.next() == nil)
+
+                subgraph.invalidate()
+                #expect(Array(element.values).isEmpty)
+                #expect(values[3].key == nil)
+                #expect(values[3].value == .nil)
+                #expect(values[3].type == nil)
+                #expect(values[3].flags == 0)
             }
             withExtendedLifetime((graph, subgraph)) {}
         }

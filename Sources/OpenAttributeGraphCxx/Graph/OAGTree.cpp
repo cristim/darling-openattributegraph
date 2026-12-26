@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -18,6 +20,15 @@ struct Element {
     uint32_t flags;
     // In listing order from the last key down (see child_key).
     std::map<uint64_t, uintptr_t> children;
+    // Oldest first.
+    std::vector<uintptr_t> values;
+};
+
+struct Value {
+    OAGAttribute value;
+    OAGTypeID type;
+    std::optional<std::string> key;
+    uint32_t flags;
 };
 
 struct Tree {
@@ -31,6 +42,7 @@ std::mutex treeLock;
 std::unordered_map<OAGSubgraphRef, uint64_t> records;
 std::unordered_map<uint64_t, Tree> trees;
 std::unordered_map<uintptr_t, Element> elements;
+std::unordered_map<uintptr_t, Value> values;
 uint64_t lastRecord = 0;
 uintptr_t lastID = 0;
 
@@ -50,6 +62,13 @@ Element *find_element_locked(OAGTreeElement element) {
 }
 
 // `read` of the element, or `none` for a handle whose record is gone.
+template <typename T, typename Read>
+T read_value(OAGTreeValue value, T none, Read read) {
+    const std::lock_guard<std::mutex> lock(treeLock);
+    const auto it = values.find(reinterpret_cast<uintptr_t>(value));
+    return it != values.end() ? read(it->second) : none;
+}
+
 template <typename T, typename Read>
 T read_element(OAGTreeElement element, T none, Read read) {
     const std::lock_guard<std::mutex> lock(treeLock);
@@ -72,7 +91,7 @@ void OAGTreeBeginElement(OAGSubgraphRef subgraph, bool mayCreate, OAGAttribute v
         tree->subgraph = subgraph;
     }
     const uintptr_t id = ++lastID;
-    elements.emplace(id, Element{tree->current, value, type, flags, {}});
+    elements.emplace(id, Element{tree->current, value, type, flags, {}, {}});
     if (tree->current != 0) elements.at(tree->current).children.emplace(child_key(id), id);
     tree->elements.push_back(id);
     tree->current = id;
@@ -85,6 +104,17 @@ void OAGTreeEndElement(OAGSubgraphRef subgraph) {
     // The first element stays current.
     const uintptr_t parent = elements.at(tree->current).parent;
     if (parent != 0) tree->current = parent;
+}
+
+void OAGTreeAddElementValue(OAGSubgraphRef subgraph, OAGAttribute value, OAGTypeID type, const char *key,
+                            uint32_t flags) {
+    const std::lock_guard<std::mutex> lock(treeLock);
+    const Tree *tree = find_tree_locked(subgraph);
+    if (tree == nullptr) return;
+    const uintptr_t id = ++lastID;
+    // Apple's framework ends the process for a null key.
+    values.emplace(id, Value{value, type, key != nullptr ? std::optional<std::string>(key) : std::nullopt, flags});
+    elements.at(tree->current).values.push_back(id);
 }
 
 OAGTreeElement OAGTreeGetRoot(OAGSubgraphRef subgraph) {
@@ -103,7 +133,10 @@ void OAGTreeForget(uint64_t record) {
     const std::lock_guard<std::mutex> lock(treeLock);
     const auto tree = trees.find(record);
     if (tree == trees.end()) return;
-    for (uintptr_t id : tree->second.elements) elements.erase(id);
+    for (uintptr_t id : tree->second.elements) {
+        for (uintptr_t value : elements.at(id).values) values.erase(value);
+        elements.erase(id);
+    }
     const auto current = records.find(tree->second.subgraph);
     if (current != records.end() && current->second == record) records.erase(current);
     trees.erase(tree);
@@ -152,4 +185,34 @@ OAGTreeElement OAGTreeElementGetNextChild(OAGTreeElementChildIterator *iterator)
 
 OAGTreeElement OAGTreeElementGetNextChild2(OAGTreeElementChildIterator *iterator) {
     return OAGTreeElementGetNextChild(iterator);
+}
+
+OAGTreeElementValueIterator OAGTreeElementMakeValueIterator(OAGTreeElement element) {
+    const std::lock_guard<std::mutex> lock(treeLock);
+    const Element *found = find_element_locked(element);
+    return {element, found != nullptr ? found->values.size() : 0};
+}
+
+OAGTreeValue OAGTreeElementGetNextValue(OAGTreeElementValueIterator *iterator) {
+    const std::lock_guard<std::mutex> lock(treeLock);
+    const Element *element = find_element_locked(iterator->element);
+    if (element == nullptr || iterator->remaining == 0) return nullptr;
+    return reinterpret_cast<OAGTreeValue>(element->values[--iterator->remaining]);
+}
+
+OAGTypeID OAGTreeValueGetType(OAGTreeValue value) {
+    return read_value(value, OAGTypeID(nullptr), [](const Value &found) { return found.type; });
+}
+
+OAGAttribute OAGTreeValueGetValue(OAGTreeValue value) {
+    return read_value(value, OAGAttributeNil, [](const Value &found) { return found.value; });
+}
+
+const char *OAGTreeValueGetKey(OAGTreeValue value) {
+    return read_value(value, static_cast<const char *>(nullptr),
+                      [](const Value &found) { return found.key ? found.key->c_str() : nullptr; });
+}
+
+uint32_t OAGTreeValueGetFlags(OAGTreeValue value) {
+    return read_value(value, uint32_t(0), [](const Value &found) { return found.flags; });
 }
