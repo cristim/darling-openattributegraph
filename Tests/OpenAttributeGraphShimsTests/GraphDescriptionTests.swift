@@ -667,5 +667,15 @@ struct GraphDescriptionTests {
             }
         }
     }
+
+    @Test
+    func anOptionInADictionaryIsItsString() {
+        let options = [DescriptionOption.format: "graph/dict"] as NSDictionary
+        #expect(options["format"] as? String == "graph/dict")
+        #expect(Graph.description(nil, options: options) != nil)
+        #expect(options.allKeys.first as? DescriptionOption == .format)
+        #expect(("format" as NSString) as Any as? DescriptionOption == .format)
+        #expect(NSNumber(value: 5) as Any as? DescriptionOption == nil)
+    }
     #endif
 }
