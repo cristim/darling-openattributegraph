@@ -41,6 +41,8 @@ struct SubgraphLinks {
     bool graphReleased = false;
     // Of the graph context it was created in. The address of a context can be reused, this cannot.
     OAGUniqueID contextID = 0;
+    // Kept for the owner of the subgraph.
+    uint32_t index = 0;
     // Never freed, unlike the graph object it was created with.
     OAG::Graph *graph = nullptr;
     // In the order they were added.
@@ -363,6 +365,21 @@ void OAGSubgraphRemoveChild(OAGSubgraphRef parent, OAGSubgraphRef child) {
     pthread_mutex_unlock(&linksLock);
 }
 
+uint32_t OAGSubgraphGetIndex(OAGSubgraphRef cf_subgraph) {
+    pthread_mutex_lock(&linksLock);
+    auto it = links.find(cf_subgraph);
+    const uint32_t index = it != links.end() ? it->second.index : 0;
+    pthread_mutex_unlock(&linksLock);
+    return index;
+}
+
+void OAGSubgraphSetIndex(OAGSubgraphRef cf_subgraph, uint32_t index) {
+    pthread_mutex_lock(&linksLock);
+    auto it = links.find(cf_subgraph);
+    if (it != links.end()) it->second.index = index;
+    pthread_mutex_unlock(&linksLock);
+}
+
 OAGSubgraphRef OAGSubgraphGetChild(OAGSubgraphRef cf_subgraph, uint32_t index, uint8_t *_Nullable tag_out) {
     OAGSubgraphRef child = nullptr;
     pthread_mutex_lock(&linksLock);
@@ -467,6 +484,14 @@ bool OAGSubgraphIsDirty(OAGSubgraphRef cf_subgraph, OAGAttributeFlags flags) {
     const auto tree = subtree_locked(cf_subgraph);
     pthread_mutex_unlock(&linksLock);
     return !OAGAttributesOfSubgraphs(tree, flags, true).empty();
+}
+
+// Exact, where Apple's framework goes on returning true after the flag was cleared or the child removed.
+bool OAGSubgraphIntersects(OAGSubgraphRef cf_subgraph, OAGAttributeFlags flags) {
+    pthread_mutex_lock(&linksLock);
+    const auto tree = subtree_locked(cf_subgraph);
+    pthread_mutex_unlock(&linksLock);
+    return !OAGAttributesOfSubgraphs(tree, flags, false).empty();
 }
 
 OAGObserverID OAGSubgraphAddObserver(OAGSubgraphRef cf_subgraph,
