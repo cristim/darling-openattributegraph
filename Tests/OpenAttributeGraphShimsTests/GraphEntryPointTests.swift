@@ -63,6 +63,7 @@ private final class Runs {
     /// For each run: whether the body was marked as modified, and whether the rule counted as modified.
     var seen: [[Bool]] = []
     var cancels = false
+    var had: [Int?] = []
 }
 
 private struct Marked: StatefulRule {
@@ -81,6 +82,18 @@ private struct Marked: StatefulRule {
 private struct Doubled: Rule {
     let source: Attribute<Int>
     var value: Int { source.value * 2 }
+}
+
+private struct Counting: StatefulRule {
+    typealias Value = Int
+
+    let source: Attribute<Int>
+    let runs: Runs
+
+    mutating func updateValue() {
+        runs.had.append(hasValue ? value : nil)
+        value = source.value
+    }
 }
 
 private struct Visitor: AttributeBodyVisitor {
@@ -334,6 +347,36 @@ struct GraphEntryPointTests {
             #expect(runs.seen.count == 2)
             #expect(!attribute.valueState.contains(.selfModified))
             #expect(!attribute.valueState.contains(.dirty))
+        }
+    }
+
+    @Test
+    func aStatefulRuleWithAnInitialValueDoesNotRunUntilItIsStale() {
+        scene { _, subgraph in
+            let runs = Runs()
+            let flagged = AnyAttribute.Flags(rawValue: 1)
+            let attribute = Attribute(Counting(source: Attribute(value: 1), runs: runs), initialValue: 3)
+            attribute.flags = flagged
+            subgraph.update(flags: flagged)
+            #expect(!attribute.valueState.contains(.dirty))
+            #expect(attribute.changedValue() == (3, false))
+            #expect(runs.had == [])
+            attribute.mutateBody(as: Counting.self, invalidating: true) { _ in }
+            #expect(attribute.value == 1)
+            #expect(runs.had == [3])
+        }
+    }
+
+    @Test
+    func aRuleWithAnInitialValueIsNewsToItsReader() {
+        scene { _, _ in
+            let source = Attribute(value: 10)
+            let attribute = Attribute(Doubled(source: source), initialValue: 3)
+            let reader = Attribute(Doubled(source: attribute))
+            #expect(reader.value == 6)
+            // It never ran, so it has no input that could make it stale.
+            source.value = 20
+            #expect(attribute.value == 3)
         }
     }
 }
