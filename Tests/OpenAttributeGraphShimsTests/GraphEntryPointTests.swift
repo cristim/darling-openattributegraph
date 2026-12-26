@@ -602,4 +602,21 @@ struct GraphEntryPointTests {
             #expect(calls == 1)
         }
     }
+
+    @Test
+    func theCEntryPointInstallsTheMainThreadHandler() {
+        scene { graph, _ in
+            let rule = Attribute(SeedRule(seed: 6))
+            var events: [String] = []
+            OAGGraphWithMainThreadHandler(graph, {
+                events.append("body")
+                #expect(rule.value == 6)
+            }, { work in
+                events.append("handler")
+                work()
+                events.append("done")
+            })
+            #expect(events == ["body", "handler", "done"])
+        }
+    }
 }
