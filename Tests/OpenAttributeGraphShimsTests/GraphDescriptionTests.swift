@@ -157,6 +157,14 @@ private func number(_ dictionary: NSDictionary?, _ key: String) -> Int? {
     (dictionary?[key] as? NSNumber)?.intValue
 }
 
+private func dot(_ graph: Graph?, _ options: [DescriptionOption: Any]) -> String? {
+    var all: [String: Any] = ["format": "graph/dot"]
+    for (key, value) in options {
+        all[key.rawValue as String] = value
+    }
+    return Graph.description(graph, options: all as NSDictionary) as? String
+}
+
 private func inputs(_ dictionary: NSDictionary?) -> [NSDictionary] {
     dictionary?["inputs"] as? [NSDictionary] ?? []
 }
@@ -320,9 +328,19 @@ struct GraphDescriptionTests {
             let input = Attribute(value: 1)
             let child = Subgraph(graph: graph)
             let gone = child.apply { Attribute(value: 2) }
-            child.invalidate()
+            // The running rule keeps the attribute until its end.
+            var inside = ""
+            let rule = Attribute(DotStep {
+                child.invalidate()
+                inside = graph.graphvizDescription(includeValues: false)
+                return 1
+            })
+            _ = rule.value
+            let kept = node(input.identifier, "External value", "style=\"bold\"") + "}\n"
+            #expect(inside == "digraph {\n" +
+                node(rule.identifier, "DotStep", "fillcolor=cyan style=\"dashed,filled\" color=red") + kept)
             #expect(graph.graphvizDescription(includeValues: false) ==
-                "digraph {\n" + node(input.identifier, "External value", "style=\"bold\"") + "}\n")
+                "digraph {\n" + node(rule.identifier, "DotStep", "style=\"bold\"") + kept)
             withExtendedLifetime(gone) {}
         }
     }
@@ -366,7 +384,54 @@ struct GraphDescriptionTests {
         }
     }
 
+    @Test
+    func graphvizDescriptionInARuleListsNoInputThatItsRunBeforeDidNotRead() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        subgraph.apply {
+            let once = Attribute(value: 1)
+            let always = Attribute(value: 1)
+            var texts: [String] = []
+            let rule = Attribute(DotStep {
+                let sum = always.value + (texts.isEmpty ? once.value : 0)
+                texts.append(graph.graphvizDescription(includeValues: false))
+                return sum
+            })
+            for run in 1 ... 3 {
+                always.value = run
+                _ = rule.value
+            }
+            let start = "  _\(once.identifier.rawValue) -> _\(rule.identifier.rawValue)["
+            #expect(texts.map { $0.contains(start) } == [true, true, false])
+        }
+    }
+
     #if canImport(Darwin)
+    @Test
+    func descriptionOptionKeys() {
+        #expect(DescriptionOption.includeValues.rawValue as String == "include-values")
+        #expect(DescriptionOption.truncationLimit.rawValue as String == "truncation-limit")
+        #expect(DescriptionOption.maxFrames.rawValue as String == "max-frames")
+    }
+
+    @Test
+    func dotFormatTakesValueAndTruncationOptions() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        subgraph.apply {
+            let input = Attribute(value: "abcdefghij")
+            let id = input.identifier.rawValue
+            func expected(_ label: String) -> String {
+                "digraph {\n  _\(id)[label=\"\(id): \(label)\" style=\"bold\"];\n}\n"
+            }
+            #expect(dot(graph, [:]) == expected("External value"))
+            #expect(dot(graph, [.includeValues: true]) == expected("External value → abcdefghij"))
+            #expect(dot(graph, [.includeValues: true, .truncationLimit: 4]) == expected("Exte… → abcd…"))
+            #expect(dot(graph, [.includeValues: true, .truncationLimit: 0]) == expected("… → …"))
+            #expect(dot(nil, [:]) == nil)
+        }
+    }
+
     @Test
     func stackFrameDescribesTheRuleAndItsInputs() {
         let graph = Graph()

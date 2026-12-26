@@ -14,6 +14,8 @@
 
 const CFStringRef OAGDescriptionFormat = CFSTR("format");
 const CFStringRef OAGDescriptionIncludeValues = CFSTR("include-values");
+const CFStringRef OAGDescriptionTruncationLimit = CFSTR("truncation-limit");
+const CFStringRef OAGDescriptionMaxFrames = CFSTR("max-frames");
 
 // Graph.swift: the metatype as a retained object.
 extern "C" const void *OAGSwiftCopyTypeObject(const void *type);
@@ -51,6 +53,15 @@ NSDictionary * _Nullable frame_description(const OAG::Graph * _Nullable graph, N
     if (inputs.count != 0) result[@"inputs"] = inputs;
     return result;
 }
+
+size_t truncation_limit(NSDictionary *options) {
+    NSNumber *number = options[(__bridge NSString *)OAGDescriptionTruncationLimit];
+    return number != nil ? number.unsignedIntegerValue : OAG::kTruncationLimit;
+}
+
+bool includes_values(NSDictionary *options) {
+    return [options[(__bridge NSString *)OAGDescriptionIncludeValues] boolValue];
+}
 }
 
 CFTypeRef OAG::Graph::description(const Graph * _Nullable graph, NSDictionary* dic) {
@@ -58,9 +69,13 @@ CFTypeRef OAG::Graph::description(const Graph * _Nullable graph, NSDictionary* d
         NSDictionary *frame = frame_description(graph, dic);
         return frame != nil ? CFAutorelease(CFBridgingRetain(frame)) : NULL;
     }
-    // TODO
-    // For "format": "graph/dict" - NSMutableDictionray
-    // For "format": "graph/dot" - NSMutableString
+    if ([dic[(__bridge NSString *)OAGDescriptionFormat] isEqual:(__bridge NSString *)OAGDescriptionFormatDot]) {
+        if (graph == nullptr) return NULL;
+        const auto snapshot = OAG::snapshot_graph(*graph, includes_values(dic));
+        const auto text = OAG::dot_description(snapshot, truncation_limit(dic));
+        return CFAutorelease(CFBridgingRetain([NSMutableString stringWithUTF8String:text.c_str()]));
+    }
+    // TODO: "graph/dict", an NSMutableDictionary.
     return NULL;
 }
 

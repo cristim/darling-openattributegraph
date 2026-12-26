@@ -90,7 +90,7 @@ struct GraphCompatibilityTests {
         #expect((dic["graphs"] as? NSArray)?.count == 0)
     }
 
-    @Test(.disabled(if: !compatibilityTestEnabled, "Not implemented on OAG"))
+    @Test
     func graphDescriptionDot() throws {
         let options = NSMutableDictionary()
         options[DescriptionOption.format] = Graph.descriptionFormatDot
