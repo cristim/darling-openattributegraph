@@ -140,6 +140,8 @@ public:
     std::atomic<bool> needsUpdate{false};
     // Only used by the attributes, under their lock.
     bool deferringSubgraphInvalidation = false;
+    // The number of the latest such deferral.
+    uint64_t deferrals = 0;
 
     bool has_contexts() const OAG_NOEXCEPT;
 
