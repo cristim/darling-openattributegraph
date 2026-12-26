@@ -12,8 +12,6 @@
 
 extern "C" void *swift_retain(void *object);
 extern "C" void swift_release(void *object);
-// Implemented with the attributes (OAGAttribute.cpp).
-extern "C" OAGAttribute OAGGraphExchangeUpdatingAttribute(OAGAttribute attribute, const void **subgraph);
 
 namespace {
 // Guards the context lists of all graphs and, against a delivery, their update callbacks.
@@ -117,7 +115,8 @@ void OAG::Graph::deliver_needs_update(OAGAttribute keep) OAG_NOEXCEPT {
     OAGAttributesBeginUse();
     // What they read is no input of the rule whose read of another graph may have started this transaction.
     const void *subgraph = nullptr;
-    const OAGAttribute outer = OAGGraphExchangeUpdatingAttribute(OAGAttributeNil, &subgraph);
+    bool modified = false;
+    const OAGAttribute outer = OAGGraphExchangeUpdatingAttribute(OAGAttributeNil, &subgraph, &modified);
     for (const auto &[id, callback] : due) {
         // An earlier callback may have destroyed the context. By identifier: its address can be reused.
         pthread_mutex_lock(&contextsLock);
@@ -126,7 +125,7 @@ void OAG::Graph::deliver_needs_update(OAGAttribute keep) OAG_NOEXCEPT {
         if (shares) callback();
         if (const void *kept = callback.context()) swift_release(const_cast<void *>(kept));
     }
-    OAGGraphExchangeUpdatingAttribute(outer, &subgraph);
+    OAGGraphExchangeUpdatingAttribute(outer, &subgraph, &modified);
     OAGAttributesEndUse(keep);
 }
 
