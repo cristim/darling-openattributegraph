@@ -8,7 +8,10 @@
 #include <OpenAttributeGraphCxx/Misc/assert.hpp>
 #include "../Attribute/AttributeUse.hpp"
 #include <algorithm>
+#include <deque>
+#include <optional>
 #include <pthread.h>
+#include <string>
 
 namespace {
 struct Registration {
@@ -27,6 +30,20 @@ struct Registration {
 pthread_mutex_t tracesLock = PTHREAD_MUTEX_INITIALIZER;
 // Oldest first. Guarded by tracesLock.
 std::vector<Registration> &registrations = *new std::vector<Registration>;
+
+struct NamedEvent {
+    std::string name;
+    std::optional<std::string> subsystem;
+};
+// Never shrinks, so that the strings stay where they are. Guarded by tracesLock.
+std::deque<NamedEvent> &namedEvents = *new std::deque<NamedEvent>;
+
+const NamedEvent *named_event(uint32_t event_id) {
+    pthread_mutex_lock(&tracesLock);
+    const NamedEvent *event = event_id != 0 && event_id <= namedEvents.size() ? &namedEvents[event_id - 1] : nullptr;
+    pthread_mutex_unlock(&tracesLock);
+    return event;
+}
 
 // What a callback reads is no input of the running rule.
 class CallbackScope {
@@ -173,4 +190,56 @@ bool OAGGraphIsTracingActive(OAGGraphRef graph) {
 
 CFStringRef OAGGraphCopyTracePath(OAGGraphRef graph) {
     return nullptr;
+}
+
+bool OAGGraphTraceEventEnabled(OAGGraphRef graph, uint32_t event_id) {
+    if (graph->context.isInvalid()) return false;
+    const GraphRetain retain(graph);
+    bool enabled = false;
+    deliver(&graph->context.get_graph(), [&](const Registration &entry) {
+        if (enabled || entry.trace->events < OAGTraceEventsNamed) return;
+        if (entry.trace->named_event_enabled != nullptr) {
+            enabled = entry.trace->named_event_enabled(entry.context, event_id);
+        }
+    });
+    return enabled;
+}
+
+void OAGGraphAddTraceEvent(OAGGraphRef graph, const char *name, const void *value, OAGTypeID type) {
+    if (graph->context.isInvalid()) return;
+    const GraphRetain retain(graph);
+    deliver(&graph->context.get_graph(), [=](const Registration &entry) {
+        if (entry.trace->events < OAGTraceEventsCustom || entry.trace->custom_event == nullptr) return;
+        entry.trace->custom_event(entry.context, graph, name, value, type);
+    });
+}
+
+void OAGGraphAddNamedTraceEvent(OAGGraphRef graph, uint32_t event_id, uint32_t arg_count, const void *args,
+                                CFDataRef data, uint32_t arg6) {
+    if (graph->context.isInvalid()) return;
+    const GraphRetain retain(graph);
+    deliver(&graph->context.get_graph(), [=](const Registration &entry) {
+        if (entry.trace->events < OAGTraceEventsNamed || entry.trace->named_event == nullptr) return;
+        entry.trace->named_event(entry.context, graph, event_id, arg_count, args, data, arg6);
+    });
+}
+
+uint32_t OAGGraphRegisterNamedTraceEvent(const char *name, const char *subsystem) {
+    NamedEvent event{name, std::nullopt};
+    if (subsystem != nullptr) event.subsystem = subsystem;
+    pthread_mutex_lock(&tracesLock);
+    namedEvents.push_back(std::move(event));
+    const auto event_id = static_cast<uint32_t>(namedEvents.size());
+    pthread_mutex_unlock(&tracesLock);
+    return event_id;
+}
+
+const char *OAGGraphGetTraceEventName(uint32_t event_id) {
+    const NamedEvent *event = named_event(event_id);
+    return event != nullptr ? event->name.c_str() : nullptr;
+}
+
+const char *OAGGraphGetTraceEventSubsystem(uint32_t event_id) {
+    const NamedEvent *event = named_event(event_id);
+    return event != nullptr && event->subsystem ? event->subsystem->c_str() : nullptr;
 }
