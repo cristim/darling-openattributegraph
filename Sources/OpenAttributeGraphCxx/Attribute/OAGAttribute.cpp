@@ -16,6 +16,7 @@
 #include <iterator>
 #include <optional>
 #include <pthread.h>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -187,6 +188,8 @@ struct ObservedGeneration {
     // the one in which anyInputsChanged reported a change.
     uint64_t handed = 0;
     uint64_t heard = 0;
+    // The latest read that handed the value out was one whose evaluation is not counted in `updates`.
+    bool uncounted = false;
     // The smallest identifier it was read by in the latest update of the owner that read it: where a search puts it.
     OAGAttribute leastReadAs = OAGAttributeNil;
     uint64_t leastUpdate = 0;
@@ -263,6 +266,11 @@ struct StoredAttribute {
     OAG::Graph *data = nullptr;
     // While `updating`: it had a value when the evaluation started.
     bool wasStale = false;
+    // The latest run was cancelled and nothing invalidated the rule since: it runs again only if an input changed.
+    bool cancelled = false;
+    // The inputs of the rule are being brought up to date before it runs. It cannot be entered again, but it is not
+    // running: what is read for it now is new to its run.
+    bool refreshing = false;
     // The key of the attribute in cachedAttributes, while it is there.
     std::optional<CacheKey> cacheKey;
     // Where it waits to be destroyed: with `data`, else with the graph of its owner subgraph (see adopt_locked).
@@ -527,6 +535,12 @@ void merge_record(ObservedGeneration &into, const ObservedGeneration &record) {
     into.heard = std::max(into.heard, record.heard);
 }
 
+// Called with attributeLock held.
+void mark_stale_locked(StoredAttribute *rule) {
+    rule->needsEvaluation = true;
+    rule->cancelled = false;
+}
+
 // Called with attributeLock held. A changed input makes every cached rule that
 // observed it stale, including rules that depend on those rules transitively.
 // `stored`: the source is a rule that stores its own output. It spares an observer that did not add it as an input,
@@ -546,7 +560,7 @@ void walk_observers(std::vector<OAGAttribute> pending, StoredAttribute *stored) 
                 spared = true;
                 continue;
             }
-            rule->needsEvaluation = true;
+            mark_stale_locked(rule);
             pending.push_back(rule->id);
         }
     }
@@ -560,7 +574,7 @@ void invalidateObservers(StoredAttribute *source, bool stored = false) {
 // Called with attributeLock held. True if the next read of the attribute runs its rule.
 bool is_stale_locked(const StoredAttribute *entry) {
     return (!entry->hasValue || entry->needsEvaluation) && entry->ruleIndex != 0 && entry->body != nullptr &&
-        !entry->updating && !entry->selfDestroyed;
+        !entry->updating && !entry->refreshing && !entry->selfDestroyed;
 }
 
 // Called with attributeLock held. A rule gives up its value and produces a new one on the next read. An external
@@ -573,6 +587,7 @@ TakenValue invalidate_value_locked(StoredAttribute *entry) {
     } else {
         count_change_locked(entry);
         entry->needsEvaluation = entry->external;
+        entry->cancelled = false;
     }
     invalidateObservers(entry);
     return taken;
@@ -723,7 +738,7 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
         target->read.generation = target->known.generation = UINT64_MAX;
         target->read.previousGeneration = target->known.previousGeneration = UINT64_MAX;
         if (auto *rule = findAttribute(observer->owner); rule != nullptr && !rule->updating) {
-            rule->needsEvaluation = true;
+            mark_stale_locked(rule);
             stale.push_back(rule->id);
         }
         // The new source may bring dependencies, which an added input needs: no read of the owner records them.
@@ -1234,7 +1249,7 @@ std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraph
         if (wanted.count(entry->subgraph) == 0) continue;
         if (onlyDirty) {
             const bool isRule = entry->ruleIndex != 0 && entry->body != nullptr;
-            if (!isRule || entry->updating || (entry->evaluated && !entry->needsEvaluation)) continue;
+            if (!isRule || entry->updating || entry->refreshing || (entry->evaluated && !entry->needsEvaluation)) continue;
         }
         // An apply or update keeps what it lists, also if its own callbacks invalidate it.
         hold_locked(entry->queue);
@@ -1665,13 +1680,16 @@ OAGAttribute current_reader() {
 // Called with attributeLock held, after a cancelled run. The rule stays stale, and its inputs are as new to its next run
 // as they were to this one.
 void leave_cancelled_locked(StoredAttribute *rule) {
-    rule->needsEvaluation = true;
+    rule->needsEvaluation = rule->cancelled = true;
     for (const auto &[input, observer] : rule->inputs) {
         for (Seen *seen : {&observer->read, &observer->known}) {
             if (seen->update == rule->update) seen->generation = seen->previousGeneration;
         }
     }
 }
+
+// Defined below, with the inputs it walks.
+bool update_inputs_locked(StoredAttribute *rule);
 
 // Reads `attribute` and records it as the input `readAs` of `recorder`; a nil or destroyed recorder records nothing. A
 // weak read of a destroyed attribute gives no value; a strong one is a programming error, unless it may be refused
@@ -1768,16 +1786,28 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
     }
     bool needsUpdate = entry != nullptr && is_stale_locked(entry);
     while (needsUpdate) {
+        OAGAttributesBeginUse();
+        hold_locked(entry->queue);
+        // The rule may read them again after another thread invalidated them.
+        for (const auto &record : entry->inputs) hold_locked(record.first->queue);
+        // Without a value it runs whatever its inputs do.
+        entry->refreshing = true;
+        const bool run = !entry->hasValue || update_inputs_locked(entry);
+        entry->refreshing = false;
+        if (!run) {
+            pthread_mutex_unlock(&attributeLock);
+            OAGAttributesEndUse(attribute);
+            pthread_mutex_lock(&attributeLock);
+            entry = findAttribute(attribute);
+            needsUpdate = entry != nullptr && !entry->hasValue;
+            continue;
+        }
         const bool wasStale = entry->hasValue;
         entry->wasStale = wasStale;
         entry->updating = true;
         entry->previousUpdate = entry->update;
         entry->update = ++updateCount;
         entry->needsEvaluation = false;
-        OAGAttributesBeginUse();
-        hold_locked(entry->queue);
-        // The rule may read them again after another thread invalidated them.
-        for (const auto &record : entry->inputs) hold_locked(record.first->queue);
         pthread_mutex_unlock(&attributeLock);
         const OAGAttribute previous = updatingAttribute;
         const bool previousWasStale = updatingAttributeWasStale;
@@ -1846,6 +1876,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         if (auto *owner = findAttribute(recorder); owner != nullptr) {
             auto *observer = findOrAddObserver(entry, owner, readAs);
             observer->handed = owner->update;
+            observer->uncounted = uncountedRerun;
             // A recorder that is not running has not seen the value: its next evaluation must still find it changed.
             // One running on another thread counts as running here.
             if (owner->updating) {
@@ -1981,7 +2012,7 @@ static OAGValueState value_state_locked(OAGAttribute attribute) {
     if (entry == nullptr && source != attribute && leftValues.count(source) != 0) state |= OAGValueStateValueExists;
     if (entry != nullptr) {
         if (is_stale_locked(entry)) state |= OAGValueStateDirty;
-        if (entry->updating) state |= OAGValueStateUpdating;
+        if (entry->updating || entry->refreshing) state |= OAGValueStateUpdating;
         if (entry->hasValue) state |= OAGValueStateValueExists;
         if (entry->ruleIndex != 0 && (OAGSwiftRuleFlags(entry->ruleIndex) & OAGAttributeTypeFlagsMainThread) != 0) {
             state |= OAGValueStateMainThread;
@@ -2044,7 +2075,7 @@ const void OAG::Graph::value_mark_all() const OAG_NOEXCEPT {
     for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
         if (entry->data != this || entry->subgraphInvalid || entry->updating) continue;
         if (entry->ruleIndex == 0 || entry->external) continue;
-        entry->needsEvaluation = true;
+        mark_stale_locked(entry);
         invalidated.push_back(entry->id);
     }
     // One walk for all: one for each would visit a chain of n rules n times.
@@ -2270,6 +2301,50 @@ std::vector<std::pair<StoredAttribute *, ObservedGeneration *>> inputs_locked(co
         inputs.emplace_back(entry, observer);
     }
     return inputs;
+}
+
+// Called with attributeLock held. True if the next run of `rule` finds an input changed.
+// GUESS: inputs that its latest run did not read count too.
+bool has_news_locked(const StoredAttribute *rule) {
+    for (const auto &[entry, observer] : inputs_locked(rule, nullptr, 0)) {
+        if (observer->known.generation != entry->generation) return true;
+    }
+    return false;
+}
+
+// Called with attributeLock held, which it releases to evaluate. Brings all the stale rules that `rule` read in its
+// latest run up to date, also those it may not read again. False if the rule is not to run: one of them was cancelled,
+// or its own run was and no input has changed.
+bool update_inputs_locked(StoredAttribute *rule) {
+    // In the order of creation, like a search, not in the order they were read.
+    std::vector<std::tuple<OAGAttribute, OAGAttribute, StoredAttribute *, bool>> stale;
+    for (const auto &[input, observer] : inputs_locked(rule, nullptr, 0)) {
+        if (observer->known.update != rule->update || !is_stale_locked(input)) continue;
+        stale.emplace_back(observer->leastReadAs, input->id, input, observer->uncounted);
+    }
+    std::sort(stale.begin(), stale.end());
+    for (const auto &[readAs, id, input, uncounted] : stale) {
+        // The run of an earlier one may have invalidated it.
+        if (input->subgraphInvalid) continue;
+        const auto type = reinterpret_cast<OAGTypeID>(input->type);
+        pthread_mutex_unlock(&attributeLock);
+        bool cancelled;
+        {
+            OAG::Graph::UpdateScope scope(rule->data, rule->graph, false);
+            scope.catches_cancel = true;
+            get_value(id, id, OAGAttributeNil, 0, type, true, false, uncounted);
+            cancelled = scope.cancelled;
+        }
+        pthread_mutex_lock(&attributeLock);
+        if (cancelled) {
+            // A rule that this one is read for is cancelled too.
+            if (bool *outer = OAG::Graph::cancel_flag()) *outer = true;
+            return false;
+        }
+    }
+    if (!rule->cancelled || has_news_locked(rule)) return true;
+    rule->needsEvaluation = rule->cancelled = false;
+    return false;
 }
 }
 

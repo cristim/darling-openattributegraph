@@ -53,6 +53,17 @@ private func isDirty(_ attribute: Attribute<Int>) -> Bool {
     attribute.valueState.contains(.dirty)
 }
 
+/// An external attribute that reads nothing, and cancels in its first run.
+private struct CancellingBody: _AttributeBody {
+    let log: Log
+
+    static func _update(_ body: UnsafeMutableRawPointer, attribute _: AnyAttribute) {
+        let n = body.assumingMemoryBound(to: CancellingBody.self).pointee.log.run("external")
+        withUnsafePointer(to: n) { Graph.setOutputValue($0) }
+        if n == 1 { __OAGGraphCancelUpdate() }
+    }
+}
+
 /// A graph and an applied subgraph.
 private func scene(_ body: (Graph, Subgraph, Log) -> Void) {
     let graph = Graph()
@@ -311,6 +322,272 @@ struct UpdateCancellationTests {
                 }
                 _ = a.value
             }
+        }
+    }
+
+    @Test
+    func aCancelledInputKeepsTheRuleFromRunning() {
+        scene { _, _, log in
+            let input = Attribute(value: 1)
+            let first = canceller(log, "first", input)
+            let second = canceller(log, "second", input, cancels: { _ in false })
+            let outer = rule(log, "outer") { step, _ in step.store(first.value + second.value) }
+            #expect(outer.value == 202)
+            input.value = 2
+            #expect(outer.value == 202)
+            #expect(log.runs == ["first": 2, "second": 1, "outer": 1])
+            #expect(isDirty(outer) && isDirty(first) && isDirty(second))
+            #expect(!outer.valueState.contains(.updating))
+            #expect(outer.value == 204)
+            #expect(log.runs == ["first": 3, "second": 2, "outer": 2])
+        }
+    }
+
+    @Test
+    func aCancelReachesThroughRulesThatDoNotRun() {
+        scene { _, _, log in
+            let input = Attribute(value: 1)
+            let b = canceller(log, "b", input)
+            let x = rule(log, "x") { step, _ in step.store(b.value) }
+            let y = rule(log, "y") { step, _ in step.store(x.value) }
+            #expect(y.value == 101)
+            input.value = 2
+            #expect(y.value == 101)
+            #expect(log.runs == ["b": 2, "x": 1, "y": 1])
+        }
+    }
+
+    @Test
+    func aCancelInASkippedInputCancelsTheRunningReader() {
+        scene { _, _, log in
+            let input = Attribute(value: 1)
+            let b = canceller(log, "b", input)
+            let mid = rule(log, "mid") { step, _ in step.store(b.value) }
+            #expect(mid.value == 101)
+            input.value = 2
+            let outer = rule(log, "outer") { step, _ in
+                step.store(mid.value)
+                log.seen.append("outer \(__OAGGraphUpdateWasCancelled())")
+            }
+            #expect(outer.value == 101)
+            #expect(log.seen.last == "outer true")
+            #expect(log.runs["mid"] == 1)
+        }
+    }
+
+    @Test
+    func aCancelledRuleWithoutNewsIsNotRunAgain() {
+        scene { graph, _, log in
+            let input = Attribute(value: 1)
+            let a = canceller(log, "a", input)
+            #expect(a.value == 101)
+            graph.invalidateAllValues()
+            #expect(a.value == 101)
+            #expect(isDirty(a))
+            #expect(a.value == 101)
+            #expect(!isDirty(a))
+            #expect(log.runs["a"] == 2)
+            // What makes it stale again is no matter of news.
+            graph.invalidateAllValues()
+            #expect(a.value == 101)
+            #expect(log.runs["a"] == 3)
+        }
+    }
+
+    @Test
+    func anInvalidatedExternalAttributeRunsAfterACancel() {
+        scene { _, _, log in
+            let attribute: Attribute<Int> = withUnsafePointer(to: CancellingBody(log: log)) { body in
+                Attribute(body: body, value: nil, flags: .external) { CancellingBody._update }
+            }
+            #expect(attribute.value == 1)
+            attribute.invalidateValue()
+            #expect(attribute.value == 2)
+        }
+    }
+
+    // Also inputs that the rule then does not read again.
+    @Test(arguments: [false, true])
+    func allInputsOfTheLatestRunAreBroughtUpToDateFirst(_ flagIsARule: Bool) {
+        scene { _, _, log in
+            let gate = Attribute(value: 1)
+            let flag = flagIsARule ? rule(log, "flag") { step, _ in step.store(gate.value) } : gate
+            let input = Attribute(value: 1)
+            let a = canceller(log, "a", input, cancels: { _ in false })
+            let outer = rule(log, "outer") { step, _ in step.store(flag.value == 1 ? a.value : 0) }
+            #expect(outer.value == 101)
+            gate.value = 0
+            input.value = 2
+            #expect(outer.value == 0)
+            #expect(log.runs["a"] == 2)
+        }
+    }
+
+    @Test
+    func anInputNotReadInTheLatestRunIsNotEvaluatedEarly() {
+        scene { _, _, log in
+            let gate = Attribute(value: 1)
+            let input = Attribute(value: 1)
+            let a = canceller(log, "a", input, cancels: { _ in false })
+            let outer = rule(log, "outer") { step, _ in step.store(gate.value == 1 ? a.value : 0) }
+            #expect(outer.value == 101)
+            gate.value = 0
+            #expect(outer.value == 0)
+            input.value = 2
+            #expect(outer.value == 0)
+            #expect(log.runs["a"] == 1)
+        }
+    }
+
+    @Test
+    func aRuleWhoseValueIsTakenWhileAnInputCancelsIsEvaluated() {
+        scene { _, _, log in
+            let input = Attribute(value: 1)
+            var outer: Attribute<Int>!
+            let inner = rule(log, "inner") { step, n in
+                step.store(100 + input.value)
+                if n == 2 {
+                    outer.invalidateValue()
+                    __OAGGraphCancelUpdate()
+                }
+            }
+            outer = rule(log, "outer") { step, _ in step.store(inner.value) }
+            #expect(outer.value == 101)
+            input.value = 2
+            #expect(outer.value == 102)
+            #expect(log.runs == ["inner": 3, "outer": 2])
+        }
+    }
+
+    @Test
+    func anInputThatReadsTheRuleEarlyGetsItsOldValue() {
+        scene { _, _, log in
+            let input = Attribute(value: 1)
+            var outer: Attribute<Int>?
+            let inner = rule(log, "inner") { step, _ in
+                let value = input.value
+                if value == 2, let outer { log.seen.append("\(outer.value) \(outer.valueState.contains(.updating))") }
+                step.store(100 + value)
+            }
+            let reader = rule(log, "outer") { step, _ in step.store(inner.value) }
+            #expect(reader.value == 101)
+            outer = reader
+            input.value = 2
+            #expect(reader.value == 102)
+            #expect(log.seen == ["101 true"])
+            #expect(log.runs["outer"] == 2)
+        }
+    }
+
+    // macOS aborts when a rule sets a value that has readers, so this is OAG's own behaviour. The rule
+    // has no news when the set comes.
+    @Test
+    func aValueSetWhileInputsRunIsNotLost() {
+        scene { _, _, log in
+            let ext = Attribute(value: 1)
+            let input = Attribute(value: 1)
+            let a = rule(log, "a") { step, _ in step.store(10 * ext.value) }
+            let b = rule(log, "b") { step, n in
+                let value = input.value
+                if n == 1 { step.store(value) } else if n == 3 { runOnAnotherThread { ext.value = 9 } }
+            }
+            let outer = rule(log, "outer") { step, n in
+                step.store(a.value + b.value)
+                if n == 2 {
+                    runOnAnotherThread { input.value = 3 }
+                    __OAGGraphCancelUpdate()
+                }
+            }
+            #expect(outer.value == 11)
+            input.value = 2
+            #expect(outer.value == 11)
+            #expect(outer.value == 91)
+        }
+    }
+
+    @Test
+    func inputsAreBroughtUpToDateInTheOrderOfCreation() {
+        scene { _, _, log in
+            let input = Attribute(value: 1)
+            let made = ["first", "second", "third"].map { label in
+                canceller(log, label, input, cancels: { _ in false })
+            }
+            let outer = rule(log, "outer") { step, _ in step.store(made[1].value + made[2].value + made[0].value) }
+            #expect(outer.value == 303)
+            input.value = 2
+            log.seen = []
+            #expect(outer.value == 306)
+            #expect(log.seen == ["first starts false", "second starts false", "third starts false"])
+        }
+    }
+
+    @Test
+    func whatAnInputReadsForTheRuleIsNewToItsRun() {
+        scene { _, _, log in
+            let ext = Attribute(value: 1)
+            let input = Attribute(value: 1)
+            var outer: Attribute<Int>?
+            let b = rule(log, "b") { step, _ in
+                step.store(input.value)
+                if let outer { _ = AnyRuleContext(attribute: outer.identifier)[ext] }
+            }
+            let reader = rule(log, "outer") { step, _ in
+                _ = b.value
+                let (value, changed) = ext.changedValue()
+                log.seen.append("\(changed)")
+                step.store(value)
+            }
+            #expect(reader.value == 1)
+            outer = reader
+            ext.value = 2
+            input.value = 2
+            #expect(reader.value == 2)
+            #expect(log.seen == ["true", "true"])
+        }
+    }
+
+    @Test
+    func anInputInvalidatedByAnEarlierOneIsNotRun() {
+        scene { graph, _, log in
+            let input = Attribute(value: 1)
+            let child = Subgraph(graph: graph)
+            var gone = false
+            let host = rule(log, "host") { step, n in
+                step.store(input.value)
+                if n == 2 {
+                    gone = true
+                    child.invalidate()
+                }
+            }
+            let c = child.apply { rule(log, "c") { step, _ in step.store(100 + input.value) } }
+            let outer = rule(log, "outer") { step, _ in
+                let value = host.value
+                step.store(gone ? value : value + c.value)
+            }
+            #expect(outer.value == 102)
+            input.value = 2
+            #expect(outer.value == 2)
+            #expect(log.runs["c"] == 1)
+            withExtendedLifetime(child) {}
+        }
+    }
+
+    // GUESS: not measured. As while it runs, a rule waiting for its inputs is not dirty to an update.
+    @Test
+    func aRuleWaitingForItsInputsIsNotDirty() {
+        scene { _, subgraph, log in
+            let flags = AnyAttribute.Flags(rawValue: 1)
+            let input = Attribute(value: 1)
+            let inner = rule(log, "inner") { step, n in
+                step.store(input.value)
+                if n == 2 { log.seen.append("\(subgraph.isDirty(flags: flags))") }
+            }
+            let outer = rule(log, "outer") { step, _ in step.store(inner.value) }
+            outer.flags = flags
+            #expect(outer.value == 1)
+            input.value = 2
+            #expect(outer.value == 2)
+            #expect(log.seen == ["false"])
         }
     }
 }
