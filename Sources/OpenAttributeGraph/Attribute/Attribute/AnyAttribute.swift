@@ -45,6 +45,9 @@ extension AnyAttribute {
         addInput(attribute.identifier, options: options, token: token)
     }
 
+    @available(*, deprecated, renamed: "subgraphOrNil")
+    public var subgraph2: Subgraph? { subgraphOrNil }
+
     // FIXME: Use AttributeType instead
     public func visitBody<Body: AttributeBodyVisitor>(_ visitor: inout Body) {
         let bodyType = info.type.advanced(by: 1).pointee.self_id.type as! _AttributeBody.Type

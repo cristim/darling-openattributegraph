@@ -170,7 +170,7 @@ OAGSubgraphRef OAGGraphGetAttributeSubgraph(OAGAttribute attribute) OAG_SWIFT_NA
 
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
-_Nullable OAGSubgraphRef OAGGraphGetAttributeSubgraph2(OAGAttribute attribute) OAG_SWIFT_NAME(getter:OAGAttribute.subgraph2(self:));
+_Nullable OAGSubgraphRef OAGGraphGetAttributeSubgraph2(OAGAttribute attribute) OAG_SWIFT_NAME(getter:OAGAttribute.subgraphOrNil(self:));
 
 // The value of the rule `body`, kept in an attribute that equal bodies share: one per subgraph of `attribute`, the owner,
 // or per current subgraph if that is nil. The pointer is that of any read: good until the rule runs again or the graph
@@ -202,4 +202,3 @@ OAG_IMPLICIT_BRIDGING_DISABLED
 OAG_ASSUME_NONNULL_END
 
 #endif /* OAGAttribute_h */
-

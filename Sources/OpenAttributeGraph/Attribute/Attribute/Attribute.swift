@@ -208,6 +208,9 @@ public struct Attribute<Value> {
         #endif
     }
 
+    @_alwaysEmitIntoClient
+    public var subgraphOrNil: Subgraph? { identifier.subgraphOrNil }
+
     // MARK: - Value
 
     public var value: Value {

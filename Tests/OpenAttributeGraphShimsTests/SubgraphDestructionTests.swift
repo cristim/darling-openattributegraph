@@ -608,7 +608,7 @@ struct SubgraphDestructionTests {
                     let released = Subgraph(graph: graph)
                     attribute = released.apply { Attribute(value: 1) }
                 }
-                forgotten = attribute.identifier.subgraph2 == nil
+                forgotten = attribute.identifier.subgraphOrNil == nil
                 return 0
             })
         }
