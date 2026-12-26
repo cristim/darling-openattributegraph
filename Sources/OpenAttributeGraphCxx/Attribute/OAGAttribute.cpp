@@ -201,12 +201,16 @@ struct TakenValue {
     }
 };
 
-// What strong reads still get of a destroyed attribute until the graph is destroyed: its last value.
+// What strong reads still get of a destroyed attribute until the graph is destroyed: its last value, or, for an offset
+// or indirect one, what it read through.
 // A rule destroyed without a value has nothing to keep, so a strong read of it aborts, also when invalidateValue or
 // mutateBody(invalidating: true) dropped the value first. Upstream never destroys attributes and would run the rule.
 struct LeftValue {
     TakenValue value;
     OAGGraphRef graph;
+    OAGAttribute parent = OAGAttributeNil;
+    uint64_t offset = 0;
+    uint64_t size = kWhole;
 };
 std::unordered_map<OAGAttribute, LeftValue> &leftValues = *new std::unordered_map<OAGAttribute, LeftValue>;
 
@@ -242,10 +246,17 @@ TakenValue take_value_locked(StoredAttribute *entry) {
     return take_value(entry->type, entry->storage);
 }
 
-// Called with attributeLock held. What `id` reads through and the offset in it. The parent is nil at the end of the
-// chain.
+// Called with attributeLock held. What is left of a destroyed offset or indirect attribute, or null.
+const LeftValue *find_left_link(OAGAttribute attribute) {
+    const auto left = leftValues.find(attribute);
+    return left != leftValues.end() && left->second.parent != OAGAttributeNil ? &left->second : nullptr;
+}
+
+// Called with attributeLock held. What `id` reads through, destroyed attributes included, and the offset in it. The
+// parent is nil at the end of the chain.
 std::pair<OAGAttribute, uint64_t> parent_of_locked(OAGAttribute id) {
     if (const auto *entry = findAttribute(id)) return {entry->parent, entry->offset};
+    if (const auto *left = find_left_link(id)) return {left->parent, left->offset};
     return {OAGAttributeNil, 0};
 }
 
@@ -299,18 +310,36 @@ bool reads_through_locked(OAGAttribute id, OAGAttribute via) {
     return true;
 }
 
+// Called with attributeLock held. The graph of the attribute whose value `id` reads, destroyed ones included. Nothing if
+// there is none, or its graph is destroyed.
+std::optional<OAGGraphRef> source_graph_locked(OAGAttribute id) {
+    id = find_source_locked(id).first;
+    if (const auto *entry = findAttribute(id)) {
+        return entry->graphDestroyed ? std::nullopt : std::optional(entry->graph);
+    }
+    const auto left = leftValues.find(id);
+    return left != leftValues.end() ? std::optional(left->second.graph) : std::nullopt;
+}
+
 // Called with attributeLock held.
 ReadKey read_key(OAGAttribute attribute) {
     ReadKey key{attribute, 0, kWhole};
-    // An indirect attribute (one with a default source) stands for itself, as its source can change.
-    for (auto *entry = findAttribute(attribute);
-         entry != nullptr && entry->parent != OAGAttributeNil && entry->defaultSource == OAGAttributeNil;
-         entry = findAttribute(entry->parent)) {
-        if (key.size == kWhole) key.size = entry->size;
-        key.offset += entry->offset;
-        key.attribute = entry->parent;
+    for (;;) {
+        if (const auto *entry = findAttribute(key.attribute)) {
+            // An indirect attribute (one with a default source) stands for itself, as its source can change.
+            if (entry->parent == OAGAttributeNil || entry->defaultSource != OAGAttributeNil) return key;
+            if (key.size == kWhole) key.size = entry->size;
+            key.offset += entry->offset;
+            key.attribute = entry->parent;
+        } else if (const auto *link = find_left_link(key.attribute)) {
+            // A destroyed one cannot get another source.
+            if (key.size == kWhole) key.size = link->size;
+            key.offset += link->offset;
+            key.attribute = link->parent;
+        } else {
+            return key;
+        }
     }
-    return key;
 }
 
 // Called with attributeLock held.
@@ -566,18 +595,21 @@ bool is_invalidated_locked(OAGAttribute id) {
 // attribute that was read through, so that the owner hears of the next source, or else it is deleted.
 void keep_on_holder_locked(ObservedGeneration *observer) {
     auto *owner = findAttribute(observer->owner);
-    auto *holder = owner != nullptr ? record_holder_locked(observer->key.attribute) : nullptr;
+    // A destroyed indirect attribute in the key is named as its link does (see destroy_invalidated_locked).
+    const ReadKey key = find_left_link(observer->key.attribute) != nullptr ? read_key(observer->readAs) : observer->key;
+    auto *holder = owner != nullptr ? record_holder_locked(key.attribute) : nullptr;
     // A holder without a parent is a source that is still there: the destroyed attribute was only a dependency.
     if (holder == nullptr || holder->parent == OAGAttributeNil) {
         delete observer;
         return;
     }
     for (auto *other = holder->observers; other != nullptr; other = other->next) {
-        if (other->owner != observer->owner || !(other->key == observer->key)) continue;
+        if (other->owner != observer->owner || !(other->key == key)) continue;
         merge_record(*other, *observer);
         delete observer;
         return;
     }
+    observer->key = key;
     observer->next = holder->observers;
     holder->observers = observer;
     owner->inputs.emplace_back(holder, observer);
@@ -632,6 +664,14 @@ void destroy_invalidated_locked(OAGAttribute keep) {
                 set_source_locked(entry, entry->defaultSource);
             }
         }
+        // A destroyed offset or indirect attribute still reads through to its source. Done while all are findable.
+        for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+            if (!entry->subgraphInvalid || entry->parent == OAGAttributeNil) continue;
+            if (const auto graph = source_graph_locked(entry->id)) {
+                const uint64_t size = entry->defaultSource != OAGAttributeNil ? kWhole : entry->size;
+                leftValues.emplace(entry->id, LeftValue{{}, *graph, entry->parent, entry->offset, size});
+            }
+        }
         std::unordered_set<OAGAttribute> removed;
         for (auto **cursor = &attributes; *cursor != nullptr;) {
             auto *entry = *cursor;
@@ -652,6 +692,22 @@ void destroy_invalidated_locked(OAGAttribute keep) {
                     if (removed.count(observer->key.attribute) == 0) {
                         cursor = &observer->next;
                         continue;
+                    }
+                    // A destroyed indirect attribute still reads this one: the record now names what that does.
+                    if (find_left_link(observer->key.attribute) != nullptr &&
+                        record_holder_locked(observer->key.attribute) == entry) {
+                        const ReadKey key = read_key(observer->readAs);
+                        auto *other = entry->observers;
+                        while (other != nullptr &&
+                               (other == observer || other->owner != observer->owner || !(other->key == key))) {
+                            other = other->next;
+                        }
+                        if (other == nullptr) {
+                            observer->key = key;
+                            cursor = &observer->next;
+                            continue;
+                        }
+                        merge_record(*other, *observer);
                     }
                 }
                 *cursor = observer->next;
@@ -683,7 +739,7 @@ void destroy_invalidated_locked(OAGAttribute keep) {
 OAGAttribute create_offset_attribute(OAGAttribute attribute, uint64_t offset, std::optional<uint64_t> size,
                                      OAGAttribute defaultSource = OAGAttributeNil) {
     pthread_mutex_lock(&attributeLock);
-    if (findAttribute(attribute) == nullptr) {
+    if (findAttribute(attribute) == nullptr && leftValues.count(attribute) == 0) {
         pthread_mutex_unlock(&attributeLock);
         return OAGAttributeNil;
     }
@@ -1028,7 +1084,8 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
     // Identifiers are multiples of four and never reused, so an allocated one that is missing was destroyed.
     // A rule that was destroyed before it produced a value can never produce one, so it reads like a missing one.
     if (entry == nullptr && !weak) {
-        if (const auto left = leftValues.find(attribute); left != leftValues.end()) {
+        if (const auto left = leftValues.find(attribute);
+            left != leftValues.end() && left->second.parent == OAGAttributeNil) {
             const auto [leftType, storage] = left->second.value;
             const auto *requested = reinterpret_cast<const OAG::swift::metadata *>(type);
             // Without a type the read only brings the attribute up to date. A type that does not fit falls through to
@@ -1043,7 +1100,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
     const bool destroyed = entry != nullptr ? entry->selfDestroyed && !entry->hasValue
                                             : attribute != 0 && attribute % kAttributeIDStride == 0 &&
                                                   attribute / kAttributeIDStride < attributeTable.size();
-    if (!weak && destroyed) {
+    if (!weak && destroyed && find_left_link(attribute) == nullptr) {
         pthread_mutex_unlock(&attributeLock);
         if (refuse) return {nullptr, static_cast<OAGChangedValueFlags>(0)};
         OAG::precondition_failure("reading destroyed attribute %u", static_cast<uint32_t>(attribute));
@@ -1064,8 +1121,14 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         pthread_mutex_lock(&attributeLock);
         entry = findAttribute(attribute);
     }
-    const OAGAttribute parent = entry != nullptr ? entry->parent : OAGAttributeNil;
-    const uint64_t offset = entry != nullptr ? entry->offset : 0;
+    OAGAttribute parent = entry != nullptr ? entry->parent : OAGAttributeNil;
+    uint64_t offset = entry != nullptr ? entry->offset : 0;
+    // A destroyed offset or indirect attribute reads through, without running its dependency. A live source is read, and
+    // recorded, like any other.
+    if (const auto *link = entry == nullptr && !weak ? find_left_link(attribute) : nullptr) {
+        parent = link->parent;
+        offset = link->offset;
+    }
     if (parent != OAGAttributeNil) {
         auto *parentEntry = findAttribute(parent);
         OAGTypeID parentType = parentEntry != nullptr ? reinterpret_cast<OAGTypeID>(parentEntry->type) : nullptr;
