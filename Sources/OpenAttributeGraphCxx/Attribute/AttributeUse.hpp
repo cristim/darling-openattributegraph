@@ -9,8 +9,9 @@
 
 // Implemented with the attributes (OAGAttribute.cpp).
 //
-// Running rules and callbacks hold pointers into bodies and values; they are uses. `keep` is the attribute whose value
-// is about to be handed to the caller.
+// Attributes of invalidated subgraphs are destroyed only while nothing is in use: running rules and callbacks hold
+// pointers into bodies and values. Ending the last use destroys them, unless `keep` is one of them: its value is
+// about to be handed to the caller, so they wait for the end of a later use.
 void OAGAttributesBeginUse();
 void OAGAttributesEndUse(OAGAttribute keep);
 
