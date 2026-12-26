@@ -69,8 +69,9 @@ bool describe(const OAG::swift::metadata *type, const void *value, bool isBody, 
     free(text);
     return true;
 }
+}
 
-std::string dot_description(const OAG::GraphSnapshot &snapshot, size_t limit) {
+std::string OAG::dot_description(const GraphSnapshot &snapshot, size_t limit) {
     std::string text = "digraph {\n";
     for (const auto &node : snapshot.nodes) {
         const std::string name = "_" + std::to_string(node.id);
@@ -102,17 +103,13 @@ std::string dot_description(const OAG::GraphSnapshot &snapshot, size_t limit) {
     return text + "}\n";
 }
 
-// The default of "truncation-limit".
-constexpr size_t kTruncationLimit = 1024;
-}
-
 CFStringRef OAGGraphCopyGraphvizDescription(OAGGraphRef graph, bool include_values) {
     if (graph->context.isInvalid()) {
         OAG::precondition_failure("invalidated graph");
     }
     const auto snapshot = OAG::snapshot_graph(graph->context.get_graph(), include_values);
     CFMutableStringRef text = CFStringCreateMutable(CFAllocatorGetDefault(), 0);
-    append(text, dot_description(snapshot, kTruncationLimit).c_str());
+    append(text, OAG::dot_description(snapshot, OAG::kTruncationLimit).c_str());
     return text;
 }
 
