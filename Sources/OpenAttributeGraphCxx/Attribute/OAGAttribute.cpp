@@ -609,10 +609,16 @@ void notify_invalidation(OAGAttribute attribute) {
     if (graph != nullptr && !graph->context.isInvalid()) graph->context.notify_invalidation(attribute);
 }
 
-// Called with attributeLock held. True if the attribute, or a source it reads through, waits to be destroyed.
+// Called with attributeLock held. Invalidated, and not kept by a deferral of its graph. Offset and indirect attributes
+// have no graph here and never wait.
+bool is_due_locked(const StoredAttribute *entry) {
+    return entry->subgraphInvalid && (entry->data == nullptr || !entry->data->deferringSubgraphInvalidation);
+}
+
+// Called with attributeLock held. True if the attribute, or a source it reads through, is about to be destroyed.
 bool is_invalidated_locked(OAGAttribute id) {
     for (auto *entry = findAttribute(id); entry != nullptr; entry = findAttribute(entry->parent)) {
-        if (entry->subgraphInvalid) return true;
+        if (is_due_locked(entry)) return true;
     }
     return false;
 }
@@ -657,7 +663,7 @@ void destroy_attribute(StoredAttribute *entry) {
 // Called with attributeLock held.
 bool is_pending_in_graph_locked(const void *graph) {
     for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-        if (entry->subgraphInvalid && entry->graph == graph) return true;
+        if (is_due_locked(entry) && entry->graph == graph) return true;
     }
     return false;
 }
@@ -677,7 +683,7 @@ void destroy_invalidated_locked(OAGAttribute keep, const void *handlerGraph = nu
         // All bodies first, while the values of the invalidated attributes can still be read. One never evaluated cannot
         // be read once its own destroy() has run.
         for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-            if (!entry->subgraphInvalid || entry->selfDestroyed || entry->body == nullptr) continue;
+            if (!is_due_locked(entry) || entry->selfDestroyed || entry->body == nullptr) continue;
             batch.push_back(entry);
         }
         if (!batch.empty()) {
@@ -696,14 +702,14 @@ void destroy_invalidated_locked(OAGAttribute keep, const void *handlerGraph = nu
         for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
             if (entry->defaultSource == OAGAttributeNil || entry->subgraphInvalid) continue;
             auto *source = findAttribute(entry->parent);
-            if (source != nullptr && source->subgraphInvalid &&
+            if (source != nullptr && is_due_locked(source) &&
                 !reads_through_locked(entry->defaultSource, entry->id)) {
                 set_source_locked(entry, entry->defaultSource);
             }
         }
         // A destroyed offset or indirect attribute still reads through to its source. Done while all are findable.
         for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-            if (!entry->subgraphInvalid || entry->parent == OAGAttributeNil) continue;
+            if (!is_due_locked(entry) || entry->parent == OAGAttributeNil) continue;
             if (const auto graph = source_graph_locked(entry->id)) {
                 const uint64_t size = entry->defaultSource != OAGAttributeNil ? kWhole : entry->size;
                 leftValues.emplace(entry->id, LeftValue{{}, *graph, entry->parent, entry->offset, size});
@@ -712,7 +718,7 @@ void destroy_invalidated_locked(OAGAttribute keep, const void *handlerGraph = nu
         std::unordered_set<OAGAttribute> removed;
         for (auto **cursor = &attributes; *cursor != nullptr;) {
             auto *entry = *cursor;
-            if (!entry->subgraphInvalid) {
+            if (!is_due_locked(entry)) {
                 cursor = &entry->next;
                 continue;
             }
@@ -837,6 +843,22 @@ void OAGAttributesEndUse(OAGAttribute keep) {
             handingOver = false;
         }
     }
+    pthread_mutex_unlock(&attributeLock);
+}
+
+bool OAGAttributesBeginDeferral(OAG::Graph &graph) {
+    pthread_mutex_lock(&attributeLock);
+    const bool wasDeferring = std::exchange(graph.deferringSubgraphInvalidation, true);
+    pthread_mutex_unlock(&attributeLock);
+    return wasDeferring;
+}
+
+void OAGAttributesEndDeferral(OAG::Graph &graph) {
+    // Ending the use destroys what waited.
+    const OAG::AttributeUse use;
+    pthread_mutex_lock(&attributeLock);
+    graph.deferringSubgraphInvalidation = false;
+    destructionPending = true;
     pthread_mutex_unlock(&attributeLock);
 }
 
@@ -1502,6 +1524,22 @@ void OAGGraphInvalidateValue(OAGAttribute attribute) {
     pthread_mutex_unlock(&attributeLock);
     taken.destroy();
     notify_invalidation(invalidated);
+}
+
+// The rules of the graph keep their values and are evaluated again on their next read, as measured on macOS. The host
+// is not called. A running rule is left alone: macOS aborts there, and in a callback of this graph.
+const void OAG::Graph::value_mark_all() const OAG_NOEXCEPT {
+    std::vector<OAGAttribute> invalidated;
+    pthread_mutex_lock(&attributeLock);
+    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+        if (entry->data != this || entry->subgraphInvalid || entry->updating) continue;
+        if (entry->ruleIndex == 0 || entry->external) continue;
+        entry->needsEvaluation = true;
+        invalidated.push_back(entry->id);
+    }
+    // One walk for all: one for each would visit a chain of n rules n times.
+    walk_observers(std::move(invalidated), nullptr);
+    pthread_mutex_unlock(&attributeLock);
 }
 
 void OAGGraphVerifyType(OAGAttribute attribute, OAGTypeID type) {

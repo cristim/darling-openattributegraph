@@ -80,6 +80,13 @@ void OAG::Graph::Context::set_needs_update() OAG_NOEXCEPT {
     _graph->needsUpdate = true;
 }
 
+bool OAG::Graph::has_contexts() const OAG_NOEXCEPT {
+    pthread_mutex_lock(&contextsLock);
+    const bool result = !_contexts.empty();
+    pthread_mutex_unlock(&contextsLock);
+    return result;
+}
+
 // A transaction of any context of the graph serves the requests of all of them.
 void OAG::Graph::deliver_needs_update() OAG_NOEXCEPT {
     if (!needsUpdate.exchange(false)) return;

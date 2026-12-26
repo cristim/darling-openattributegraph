@@ -6,6 +6,7 @@
 #include <OpenAttributeGraphCxx/Graph/Graph.hpp>
 #include <OpenAttributeGraphCxx/Misc/assert.hpp>
 #include <OpenAttributeGraphCxx/Data/ClosureFunction.hpp>
+#include "../Attribute/AttributeUse.hpp"
 #include <new>
 #include <pthread.h>
 
@@ -56,7 +57,10 @@ CFRuntimeClass &graph_type_id() {
         if (storage->context.isInvalid()) {
             return;
         }
+        OAG::Graph &graph = storage->context.get_graph();
         storage->context.~Context();
+        // What a deferral kept goes with the graph, not with one of its contexts.
+        if (!graph.has_contexts()) OAGAttributesEndDeferral(graph);
     };
     static CFRuntimeClass klass = {
         0,
@@ -142,8 +146,10 @@ void OAGGraphInvalidate(OAGGraphRef graph) {
     if (graph->context.isInvalid()) {
         return;
     }
+    OAG::Graph &data = graph->context.get_graph();
     graph->context.~Context();
     graph->context.setInvalid(true);
+    if (!data.has_contexts()) OAGAttributesEndDeferral(data);
 }
 
 void OAGGraphInvalidateAllValues(OAGGraphRef graph) {
@@ -233,13 +239,17 @@ void OAGGraphSetNeedsUpdate(OAGGraphRef graph) {
     graph->context.set_needs_update();
 }
 
+// A subgraph invalidated while deferring is detached at once, and its attributes are destroyed at the end.
 bool OAGGraphBeginDeferringSubgraphInvalidation(OAGGraphRef graph) {
-    // TODO
-    return false;
+    if (graph->context.isInvalid()) {
+        OAG::precondition_failure("invalidated graph");
+    }
+    return OAGAttributesBeginDeferral(graph->context.get_graph());
 }
 
+// The graph may have been invalidated since the matching begin.
 void OAGGraphEndDeferringSubgraphInvalidation(OAGGraphRef graph, bool was_deferring) {
-    // TODO
+    if (!was_deferring) OAGAttributesEndDeferral(graph->context.get_graph());
 }
 
 #if OAG_TARGET_OS_DARWIN
