@@ -10,6 +10,7 @@
 #include <OpenAttributeGraphCxx/Misc/assert.hpp>
 #include <OpenAttributeGraphCxx/Misc/env.hpp>
 #include "../Attribute/AttributeUse.hpp"
+#include <optional>
 #include <pthread.h>
 #include <dispatch/dispatch.h>
 #include <algorithm>
@@ -21,7 +22,7 @@ std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraph
                                                    bool onlyDirty);
 void OAGAttributesInvalidateSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs);
 void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph);
-OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph);
+OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph, OAG::Graph **data);
 
 extern "C" void *swift_retain(void *object);
 extern "C" void swift_release(void *object);
@@ -38,6 +39,8 @@ struct SubgraphLinks {
     bool graphReleased = false;
     // Of the graph context it was created in. The address of a context can be reused, this cannot.
     OAGUniqueID contextID = 0;
+    // Never freed, unlike the graph object it was created with.
+    OAG::Graph *graph = nullptr;
     // In the order they were added.
     std::vector<OAGObserverID> observerIDs;
 };
@@ -129,6 +132,7 @@ void invalidate_subtrees(Roots roots_locked) {
         auto it = links.find(subgraph);
         if (it == links.end() || it->second.invalid) continue;
         it->second.invalid = true;
+        if (it->second.graph != nullptr) --it->second.graph->subgraphs;
         doomed.push_back(subgraph);
         for (OAGSubgraphRef child : it->second.children) pending.push_back(child);
     }
@@ -208,11 +212,13 @@ void OAGSubgraphsForgetGraph(OAGUniqueID contextID) {
     pthread_mutex_unlock(&linksLock);
 }
 
-// The graph ref of the subgraph, or null once that is released. Takes linksLock like OAGSubgraphIsInvalidated.
-OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph) {
+// The graph ref of the subgraph, or null once that is released, and in `data` the graph object, which is never freed.
+// Takes linksLock like OAGSubgraphIsInvalidated.
+OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph, OAG::Graph **data) {
     pthread_mutex_lock(&linksLock);
     const auto it = links.find(subgraph);
     const bool released = it == links.end() || it->second.graphReleased;
+    *data = it != links.end() ? it->second.graph : nullptr;
     pthread_mutex_unlock(&linksLock);
     return released ? nullptr : OAGGraphContextGetGraph(subgraph->subgraph->get_context());
 }
@@ -250,7 +256,10 @@ OAGSubgraphRef OAGSubgraphCreate2(OAGGraphRef cf_graph, OAGAttribute attribute) 
     }
     cf_subgrah->subgraph = new OAG::Subgraph((OAG::SubgraphObject *)cf_subgrah, context, attribute);
     pthread_mutex_lock(&linksLock);
+    links[cf_subgrah].graph = &context.get_graph();
     links[cf_subgrah].contextID = context.get_id();
+    ++context.get_graph().subgraphs;
+    ++context.get_graph().createdSubgraphs;
     pthread_mutex_unlock(&linksLock);
     return cf_subgrah;
 }
@@ -287,7 +296,8 @@ OAGGraphContextRef OAGSubgraphGetCurrentGraphContext() {
     if (subgraph == nullptr) {
         return nullptr;
     }
-    return OAGSubgraphFindGraph(subgraph->to_cf()) != nullptr ? subgraph->get_context() : nullptr;
+    OAG::Graph *data;
+    return OAGSubgraphFindGraph(subgraph->to_cf(), &data) != nullptr ? subgraph->get_context() : nullptr;
 }
 
 void OAGSubgraphInvalidate(OAGSubgraphRef cf_subgraph) {
@@ -310,7 +320,8 @@ OAGGraphRef OAGSubgraphGetGraph(OAGSubgraphRef cf_subgraph) {
     if (cf_subgraph->subgraph == nullptr) {
         OAG::precondition_failure("accessing invalidated subgraph");
     }
-    const OAGGraphRef graph = OAGSubgraphFindGraph(cf_subgraph);
+    OAG::Graph *data;
+    const OAGGraphRef graph = OAGSubgraphFindGraph(cf_subgraph, &data);
     if (graph == nullptr) {
         OAG::precondition_failure("accessing the released graph of a subgraph");
     }
@@ -419,6 +430,8 @@ void OAGSubgraphUpdate(OAGSubgraphRef cf_subgraph, OAGAttributeFlags flags) {
     // since they were created or since an input changed. Nothing reads them (SwiftUI's transactional attributes run
     // their effects when they are evaluated), and evaluating them may create more of them, so repeat until none is left.
     const OAG::AttributeUse use;
+    // All its evaluations belong to one transaction, which there is none of if nothing is dirty.
+    std::optional<OAG::Graph::UpdateScope> transaction;
     for (int pass = 0; pass < 64; ++pass) {
         pthread_mutex_lock(&linksLock);
         const auto tree = subtree_locked(cf_subgraph);
@@ -426,6 +439,11 @@ void OAGSubgraphUpdate(OAGSubgraphRef cf_subgraph, OAGAttributeFlags flags) {
         const auto dirty = OAGAttributesOfSubgraphs(tree, flags, true);
         if (dirty.empty()) {
             return;
+        }
+        if (!transaction) {
+            OAG::Graph *graph;
+            const OAGGraphRef ref = OAGSubgraphFindGraph(cf_subgraph, &graph);
+            transaction.emplace(graph, ref);
         }
         for (OAGAttribute attribute : dirty) {
             // GUESS: an update inside a rule is no read of that rule.
