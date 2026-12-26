@@ -56,6 +56,22 @@ struct SearchTests {
     }
 
     @Test
+    func goesNoFurtherFromWhatIsInvalidatedUnderADeferral() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let doomed = Subgraph(graph: graph)
+        let source = doomed.apply { Attribute(value: 1) }
+        let reader = subgraph.apply { sum(source) }
+        #expect(reader.value == 1)
+
+        // Not destroyed before the deferral ends, with its reader still recorded.
+        graph.withoutSubgraphInvalidation {
+            #expect(visited(source.identifier, .searchOutputs) { _ in doomed.invalidate() } == [source.identifier])
+        }
+        withExtendedLifetime((graph, subgraph, doomed)) {}
+    }
+
+    @Test
     func followsTheInputsAsThePredicateLeftThem() {
         let graph = Graph()
         let subgraph = Subgraph(graph: graph)
