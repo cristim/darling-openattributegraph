@@ -61,60 +61,85 @@ private func counts(_ graph: Graph) -> String {
 @Suite(.enabled(if: compatibilityTestEnabled), .serialized)
 struct UpdateProbe {
     @Test
-    func g_newKeyDyingOwner() {
+    func g_releasedOwnerExisting() {
+        final class Box { var sub: Subgraph? }
         let graph = Graph()
         let sub = Subgraph(graph: graph)
         let log = Log()
         let source = make(sub, 1)
         func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        let child = Subgraph(graph: graph)
-        let childOwner = make(child, 0)
+        let box = Box()
+        box.sub = Subgraph(graph: graph)
+        let childOwner = make(box.sub!, 0)
         _ = rule().cachedValue(owner: childOwner.identifier)
         let reader = make(sub, rule: {
-            child.invalidate()
-            probe("newKey", "start \(counts(graph))")
-            let value = rule(1).cachedValue(owner: childOwner.identifier)
-            probe("newKey.inside", "\(value) runs=\(log.runs) \(counts(graph))")
+            box.sub!.invalidate()
+            box.sub = nil
+            probe("releasedOwnerExisting", "start \(counts(graph))")
+            let value = rule().cachedValue(owner: childOwner.identifier)
+            probe("releasedOwnerExisting.inside", "\(value) runs=\(log.runs) \(counts(graph))")
             return value
         })
-        probe("newKey.after", "\(reader.value) runs=\(log.runs) \(counts(graph))")
+        probe("releasedOwnerExisting.after", "\(reader.value) runs=\(log.runs) \(counts(graph))")
         withExtendedLifetime(graph) {}
     }
 
     @Test
-    func g_dyingOwnerDeferred() {
+    func g_releasedOwnerNew() {
+        final class Box { var sub: Subgraph? }
         let graph = Graph()
         let sub = Subgraph(graph: graph)
         let log = Log()
         let source = make(sub, 1)
         func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        let child = Subgraph(graph: graph)
-        let childOwner = make(child, 0)
-        _ = rule().cachedValue(owner: childOwner.identifier)
-        let was = graph.beginDeferringSubgraphInvalidation()
-        child.invalidate()
-        probe("deferred", "start")
-        probe("deferred.existing", "\(rule().cachedValue(owner: childOwner.identifier)) runs=\(log.runs) \(counts(graph))")
-        graph.endDeferringSubgraphInvalidation(wasDeferring: was)
-        probe("deferred.ended", counts(graph))
+        let box = Box()
+        box.sub = Subgraph(graph: graph)
+        let childOwner = make(box.sub!, 0)
+        let reader = make(sub, rule: {
+            box.sub!.invalidate()
+            box.sub = nil
+            probe("releasedOwnerNew", "start \(counts(graph))")
+            let value = rule().cachedValue(owner: childOwner.identifier)
+            probe("releasedOwnerNew.inside", "\(value) runs=\(log.runs) \(counts(graph))")
+            return value
+        })
+        probe("releasedOwnerNew.after", "\(reader.value) runs=\(log.runs) \(counts(graph))")
         withExtendedLifetime(graph) {}
     }
 
     @Test
-    func g_offsetOwner() {
+    func g_liveOffsetOfDestroyedSource() {
+        final class Box { var sub: Subgraph? }
         let graph = Graph()
         let sub = Subgraph(graph: graph)
         let log = Log()
         let source = make(sub, 1)
         func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
-        let child = Subgraph(graph: graph)
-        let childOwner = make(child, 0)
-        let other = Subgraph(graph: graph)
-        let part = child.apply { source.unsafeOffset(at: 0, as: Int.self) }
-        _ = other
-        child.invalidate()
-        probe("offsetOwner", "start")
-        probe("offsetOwner", "\(rule().cachedValue(owner: part.identifier)) \(counts(graph))")
+        let box = Box()
+        box.sub = Subgraph(graph: graph)
+        let childOwner = make(box.sub!, 0)
+        let part = sub.apply { childOwner.unsafeOffset(at: 0, as: Int.self) }
+        box.sub!.invalidate()
+        probe("liveOffset", "start")
+        probe("liveOffset", "\(rule().cachedValue(owner: part.identifier)) \(counts(graph))")
+        withExtendedLifetime(graph) {}
+    }
+
+    @Test
+    func g_liveOffsetPlace() {
+        final class Box { var sub: Subgraph? }
+        let graph = Graph()
+        let sub = Subgraph(graph: graph)
+        let log = Log()
+        let source = make(sub, 1)
+        func rule(_ key: Int = 0) -> Double_ { Double_(source: source, log: log, key: key) }
+        let box = Box()
+        box.sub = Subgraph(graph: graph)
+        let childOwner = make(box.sub!, 0)
+        let part = sub.apply { childOwner.unsafeOffset(at: 0, as: Int.self) }
+        probe("offsetPlace.first", "\(rule().cachedValue(owner: part.identifier)) runs=\(log.runs)")
+        probe("offsetPlace.source", "\(rule().cachedValue(owner: childOwner.identifier)) runs=\(log.runs)")
+        probe("offsetPlace.own", "\(rule().cachedValue(owner: source.identifier)) runs=\(log.runs)")
         withExtendedLifetime(graph) {}
     }
 }
