@@ -426,6 +426,39 @@ struct UpdateCancellationTests {
     }
 
     @Test
+    func anInputThatACancelledRunDidNotReadIsNoNews() {
+        scene { graph, _, log in
+            let input = Attribute(value: 1)
+            let once = Attribute(value: 1)
+            let a = rule(log, "a") { step, n in
+                step.store(n == 1 ? input.value + once.value : input.value)
+                if n == 2 { __OAGGraphCancelUpdate() }
+            }
+            #expect(a.value == 2)
+            graph.invalidateAllValues()
+            #expect(a.value == 1)
+            #expect(isDirty(a))
+            #expect(a.value == 1)
+            #expect(!isDirty(a))
+            #expect(log.runs["a"] == 2)
+        }
+    }
+
+    @Test
+    func aRuleWithoutAValueRunsBeforeItsOldInputs() {
+        scene { _, _, log in
+            let input = Attribute(value: 1)
+            let old = canceller(log, "old", input, cancels: { _ in false })
+            let a = rule(log, "a") { step, n in step.store(n == 1 ? old.value : 0) }
+            #expect(a.value == 101)
+            input.value = 2
+            a.invalidateValue()
+            #expect(a.value == 0)
+            #expect(log.runs == ["old": 1, "a": 2])
+        }
+    }
+
+    @Test
     func anInputNotReadInTheLatestRunIsNotEvaluatedEarly() {
         scene { _, _, log in
             let gate = Attribute(value: 1)
