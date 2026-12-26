@@ -9,6 +9,7 @@
 #include <OpenAttributeGraph/OAGGraphContext.h>
 #include <OpenAttributeGraphCxx/Misc/assert.hpp>
 #include <OpenAttributeGraphCxx/Misc/env.hpp>
+#include "../Attribute/AttributeSnapshot.hpp"
 #include "../Attribute/AttributeUse.hpp"
 #include "OAGTree.hpp"
 #include <optional>
@@ -46,6 +47,8 @@ struct SubgraphLinks {
     bool graphReleased = false;
     // Of the graph context it was created in. The address of a context can be reused, this cannot.
     OAGUniqueID contextID = 0;
+    // Counts the subgraphs ever created: the "id" of graph descriptions.
+    uint64_t serial = 0;
     // Kept for the owner of the subgraph.
     uint32_t index = 0;
     // Never freed, unlike the graph object it was created with.
@@ -64,6 +67,7 @@ struct Observer {
 pthread_mutex_t linksLock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<OAGSubgraphRef, SubgraphLinks> links;
 std::unordered_map<OAGObserverID, Observer> observers;
+uint64_t subgraphSerial = 0;
 
 // Removes the observer and, unless it is gone already, calls it if `run` and releases it. Both without linksLock: the
 // closure and the deinitializers of its context may use the graph.
@@ -240,6 +244,18 @@ void OAGSubgraphsForgetGraph(OAGUniqueID contextID) {
     pthread_mutex_unlock(&linksLock);
 }
 
+// Takes linksLock like OAGSubgraphIsInvalidated.
+std::vector<OAG::SubgraphSnapshot> OAG::subgraphs_of(const Graph &graph) {
+    std::vector<SubgraphSnapshot> result;
+    pthread_mutex_lock(&linksLock);
+    for (const auto &[subgraph, link] : links) {
+        if (!link.invalid && link.graph == &graph) result.push_back({subgraph, link.serial, link.contextID, {}});
+    }
+    pthread_mutex_unlock(&linksLock);
+    std::sort(result.begin(), result.end(), [](const auto &lhs, const auto &rhs) { return lhs.id < rhs.id; });
+    return result;
+}
+
 // The graph ref of the subgraph, or null once that is released, and in `data` the graph object, which is never freed.
 // Takes linksLock like OAGSubgraphIsInvalidated.
 OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph, OAG::Graph **data) {
@@ -289,6 +305,7 @@ OAGSubgraphRef OAGSubgraphCreate2(OAGGraphRef cf_graph, OAGAttribute attribute) 
     pthread_mutex_lock(&linksLock);
     links[cf_subgrah].graph = &context.get_graph();
     links[cf_subgrah].contextID = context.get_id();
+    links[cf_subgrah].serial = ++subgraphSerial;
     ++context.get_graph().subgraphs;
     ++context.get_graph().createdSubgraphs;
     if (recording) {
