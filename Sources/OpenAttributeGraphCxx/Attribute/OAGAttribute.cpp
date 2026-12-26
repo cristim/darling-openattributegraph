@@ -2432,21 +2432,28 @@ bool update_inputs_locked(StoredAttribute *rule) {
 }
 }
 
+namespace {
+// Called with attributeLock held. As on macOS, an input stays listed until the end of the first run that does not read
+// it. While the inputs of a rule are brought up to date, its latest run is still the one before.
+bool is_listed_locked(const StoredAttribute *rule, const ObservedGeneration *observer) {
+    return observer->explicitInput || observer->known.update >= (rule->updating ? rule->previousUpdate : rule->update);
+}
+}
+
 OAG::FrameSnapshot OAG::snapshot_frame(OAGAttribute rule) {
     pthread_mutex_lock(&attributeLock);
     // It is running, so the use of its evaluation keeps it.
     const auto *entry = findAttribute(rule);
-    FrameSnapshot frame{rule, entry->bodyType, entry->type, {}};
-    // While its inputs are brought up to date, its latest run is still the one before.
-    const uint64_t lastUpdate = entry->updating ? entry->previousUpdate : entry->update;
+    FrameSnapshot frame{rule, entry->data != nullptr ? entry->data->id : 0, entry->bodyType, entry->type, {}};
     for (const auto &[input, observer] : inputs_locked(entry, nullptr, 0)) {
         // The dependency of an indirect attribute has a record under the same id.
         if (input != record_holder_locked(observer->readAs)) continue;
-        // As on macOS, an input stays listed until the end of the first run that does not read it.
-        if (!observer->explicitInput && observer->known.update < lastUpdate) continue;
+        if (!is_listed_locked(entry, observer)) continue;
         const uint64_t seen = entry->updating && observer->known.update == entry->update
             ? observer->known.previousGeneration : observer->known.generation;
-        frame.inputs.push_back({observer->readAs, input->bodyType, input->type, seen != input->generation});
+        const auto [node, offset] = find_source_locked(observer->readAs);
+        frame.inputs.push_back(
+            {observer->readAs, node, offset, input->bodyType, input->type, seen != input->generation});
     }
     pthread_mutex_unlock(&attributeLock);
     std::sort(frame.inputs.begin(), frame.inputs.end(),
