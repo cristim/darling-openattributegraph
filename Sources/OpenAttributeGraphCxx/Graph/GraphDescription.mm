@@ -203,14 +203,23 @@ CFTypeRef OAGGraphDescription(OAGGraphRef graph, CFDictionaryRef options) {
     #endif
 }
 
+void OAGGraphArchiveGraphJSON(OAGGraphRef graph, char const *name) {
+    #if OAG_OBJC_FOUNDATION
+    if (graph->context.isInvalid()) {
+        OAG::precondition_failure("invalidated graph");
+    }
+    OAG::Graph::write_to_file(&graph->context.get_graph(), name, 0);
+    #endif
+}
+
 void OAGGraphArchiveJSON(char const * _Nullable name) {
     #if OAG_OBJC_FOUNDATION
     OAG::Graph::write_to_file(nullptr, name, 0);
     #endif
 }
 
-void OAGGraphArchiveJSON2(char const * _Nullable name, uint8_t options) {
+void OAGGraphArchiveJSON2(char const * _Nullable name, bool exclude_values) {
     #if OAG_OBJC_FOUNDATION
-    OAG::Graph::write_to_file(nullptr, name, options);
+    OAG::Graph::write_to_file(nullptr, name, exclude_values);
     #endif
 }
