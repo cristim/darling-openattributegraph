@@ -107,6 +107,13 @@ func OAGSwiftRuleBodyMetadata(_ index: Int) -> UnsafeRawPointer {
     UnsafeRawPointer(Metadata(graphRuleType(index).body).rawValue)
 }
 
+// For the "self-type" and "value-type" of a frame description.
+@_cdecl("OAGSwiftCopyTypeObject")
+func OAGSwiftCopyTypeObject(_ type: UnsafeRawPointer) -> UnsafeRawPointer {
+    let object = unsafeBitCast(type, to: Any.Type.self) as AnyObject
+    return UnsafeRawPointer(Unmanaged.passRetained(object).toOpaque())
+}
+
 @_cdecl("OAGSwiftRuleFlags")
 func OAGSwiftRuleFlags(_ index: Int) -> UInt32 {
     graphRuleType(index).flags.rawValue
