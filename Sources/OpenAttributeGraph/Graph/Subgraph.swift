@@ -14,6 +14,19 @@ extension Subgraph {
     public typealias ChildFlags = AnyAttribute.Flags
 }
 
+// Core Foundation types are Hashable by identity on Apple platforms only.
+#if !canImport(Darwin)
+extension Subgraph: @retroactive Hashable {
+    public static func == (lhs: Subgraph, rhs: Subgraph) -> Bool {
+        lhs === rhs
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(ObjectIdentifier(self))
+    }
+}
+#endif
+
 extension Subgraph {
     public func addObserver(_ observer: @escaping () -> Void) -> Int {
         Subgraph.addObserver(self, observer: observer)

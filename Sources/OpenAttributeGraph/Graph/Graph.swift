@@ -13,6 +13,22 @@ import Darwin
 import Glibc
 #endif
 
+// The importer's conformances belong to no module: these give the library its own, which clients of the framework link.
+extension Graph: @retroactive Equatable {
+    public static func == (lhs: Graph, rhs: Graph) -> Bool {
+        lhs === rhs
+    }
+}
+
+// Core Foundation types are Hashable by identity on Apple platforms only.
+#if !canImport(Darwin)
+extension Graph: @retroactive Hashable {
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(ObjectIdentifier(self))
+    }
+}
+#endif
+
 extension Graph {
     public static func typeIndex(
         ctx: GraphContext,
