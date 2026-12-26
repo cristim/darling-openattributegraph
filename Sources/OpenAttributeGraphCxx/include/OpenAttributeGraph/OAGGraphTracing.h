@@ -7,6 +7,7 @@
 
 #include <OpenAttributeGraph/OAGBase.h>
 #include <OpenAttributeGraph/OAGGraph.h>
+#include <OpenAttributeGraph/OAGTypeID.h>
 #include <OpenAttributeGraph/OAGUniqueID.h>
 
 typedef OAG_OPTIONS(uint32_t, OAGGraphTraceOptions) {
@@ -79,6 +80,38 @@ bool OAGGraphIsTracingActive(OAGGraphRef graph);
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 CFStringRef _Nullable OAGGraphCopyTracePath(OAGGraphRef _Nullable graph);
+
+// Events go to the graph's traces, newest first, each at most once, also inside a callback. macOS may repeat one to a
+// trace after a callback removed another; this does not.
+
+// What a trace of the graph answers to `named_event_enabled`; false without one. Sending does not ask.
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+bool OAGGraphTraceEventEnabled(OAGGraphRef graph, uint32_t event_id);
+
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+void OAGGraphAddTraceEvent(OAGGraphRef graph, const char *name, const void *value, OAGTypeID type);
+
+// Unconfirmed: `data` and `arg6`.
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+void OAGGraphAddNamedTraceEvent(OAGGraphRef graph, uint32_t event_id, uint32_t arg_count, const void *_Nullable args,
+                                CFDataRef _Nullable data, uint32_t arg6);
+
+// A new identifier for each call, from 1.
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+uint32_t OAGGraphRegisterNamedTraceEvent(const char *name, const char *_Nullable subsystem);
+
+// Null for an identifier that was not registered. The strings live as long as the process.
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+const char *_Nullable OAGGraphGetTraceEventName(uint32_t event_id);
+
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+const char *_Nullable OAGGraphGetTraceEventSubsystem(uint32_t event_id);
 
 OAG_EXTERN_C_END
 
