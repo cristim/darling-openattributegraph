@@ -388,27 +388,9 @@ extension Graph {
 }
 
 extension Graph {
+    /// Writes the "graph/dict" description of this graph to a JSON file in the temporary directory. Does nothing
+    /// without the Objective-C Foundation.
     public func archiveJSON(name: String?) {
-        // Darling's Foundation overlay has no JSONSerialization and no NSDictionary bridging.
-        #if canImport(Darwin) && !OPENATTRIBUTEGRAPH_DARLING
-        let options: NSDictionary = [
-            DescriptionOption.format: "graph/dict",
-            DescriptionOption.includeValues: true,
-        ]
-        guard let description = Graph.description(self, options: options) as? [String: Any] else {
-            return
-        }
-        var name = name ?? "graph"
-        name.append(".ag-json")
-        let path = (NSTemporaryDirectory() as NSString).appendingPathComponent(name)
-        guard let data = try? JSONSerialization.data(withJSONObject: description, options: []) else {
-            return
-        }
-        let url = URL(fileURLWithPath: path)
-        do {
-            try data.write(to: url, options: [])
-            Swift.print("Wrote graph data to \"\(path)\".")
-        } catch {}
-        #endif
+        __OAGGraphArchiveGraphJSON(self, (name ?? "graph") + ".ag-json")
     }
 }
