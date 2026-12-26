@@ -2481,11 +2481,14 @@ OAG::GraphSnapshot OAG::snapshot_graph(const Graph &graph, bool values) {
             OAGSubgraphFindGraph(entry->ownerSubgraph, &owner);
             if (owner != &graph) continue;
             const auto [source, offset] = find_shown_locked(entry->parent);
-            snapshot.indirects.push_back({entry->id, {source, offset, true, false}});
+            snapshot.indirects.push_back({entry->id, {source, 0, source, offset, true, false}});
             continue;
         }
         if (entry->data != &graph) continue;
-        NodeSnapshot node{entry->id, entry->ruleIndex != 0 ? OAGSwiftRuleFlags(entry->ruleIndex) : 0,
+        const size_t bodySize = entry->bodyType != nullptr ? entry->bodyType->vw_size() : 0;
+        NodeSnapshot node{entry->id, entry->subgraph, value_state_locked(entry->id),
+                          entry->ruleIndex != 0 ? OAGSwiftRuleFlags(entry->ruleIndex) : 0,
+                          bodySize + entry->type->vw_size(),
                           entry->bodyType != nullptr ? entry->bodyType : entry->type, entry->type,
                           nullptr, nullptr, entry->hasValue,
                           is_stale_locked(entry) || entry->updating || entry->refreshing, entry->updating, {}};
@@ -2502,15 +2505,38 @@ OAG::GraphSnapshot OAG::snapshot_graph(const Graph &graph, bool values) {
             const bool changed = has_changed_locked(entry, observer, input);
             // A record that is not on the holder of what was read is that of an indirect attribute's dependency.
             if (input != record_holder_locked(observer->readAs)) {
-                node.inputs.push_back({input->id, 0, false, changed});
+                node.inputs.push_back({input->id, 0, input->id, 0, false, changed});
                 continue;
             }
             const auto [source, offset] = find_shown_locked(observer->readAs);
-            node.inputs.push_back({source, offset, observer->readAs != input->id, changed});
+            node.inputs.push_back({input->id, find_source_locked(observer->readAs).second, source, offset,
+                                   observer->readAs != input->id, changed});
         }
         snapshot.nodes.push_back(std::move(node));
     }
+    snapshot.id = graph.id;
+    snapshot.nodeCount = graph.nodes;
+    snapshot.createdNodes = graph.createdNodes;
+    snapshot.subgraphCount = graph.subgraphs;
+    snapshot.createdSubgraphs = graph.createdSubgraphs;
+    snapshot.transactions = graph.transactions;
+    snapshot.updates = graph.updates;
+    snapshot.changes = graph.changes;
+    snapshot.subgraphs = subgraphs_of(graph);
     pthread_mutex_unlock(&attributeLock);
+    // As on macOS, the nodes of a subgraph are together. `attributes` is newest first, which stays within each.
+    std::unordered_map<const void *, size_t> positions;
+    for (const auto &subgraph : snapshot.subgraphs) positions.emplace(subgraph.subgraph, positions.size());
+    const auto position = [&positions](const NodeSnapshot &node) {
+        const auto found = positions.find(node.subgraph);
+        return found != positions.end() ? found->second : positions.size();
+    };
+    std::stable_sort(snapshot.nodes.begin(), snapshot.nodes.end(),
+                     [&](const auto &lhs, const auto &rhs) { return position(lhs) < position(rhs); });
+    for (size_t i = 0; i < snapshot.nodes.size(); ++i) {
+        const size_t at = position(snapshot.nodes[i]);
+        if (at < snapshot.subgraphs.size()) snapshot.subgraphs[at].nodes.push_back(i);
+    }
     return snapshot;
 }
 

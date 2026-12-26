@@ -60,7 +60,7 @@ std::string type_name(const OAG::swift::metadata *type) {
     return result;
 }
 
-// The description of the value, or of a body that has its own. Empty if there is neither.
+// The description of the value, or of a body that has its own. False if there is neither.
 bool describe(const OAG::swift::metadata *type, const void *value, bool isBody, std::string &result) {
     if (value == nullptr) return false;
     char *text = OAGSwiftCopyDescription(type, value, isBody);
@@ -71,16 +71,32 @@ bool describe(const OAG::swift::metadata *type, const void *value, bool isBody, 
 }
 }
 
+std::string OAG::type_description(const swift::metadata *type, size_t limit) {
+    return limited(type_name(type), limit);
+}
+
+std::string OAG::body_description(const NodeSnapshot &node, size_t limit) {
+    std::string result;
+    // The description of the body type that macOS gives an attribute set from outside.
+    if ((node.typeFlags & OAGAttributeTypeFlagsExternal) != 0) result = "External value";
+    else if (!describe(node.bodyType, node.body, true, result)) result = type_name(node.bodyType);
+    return limited(result, limit);
+}
+
+bool OAG::value_description(const NodeSnapshot &node, size_t limit, std::string &result) {
+    std::string text;
+    if (!describe(node.valueType, node.value, false, text)) return false;
+    result = limited(text, limit);
+    return true;
+}
+
 std::string OAG::dot_description(const GraphSnapshot &snapshot, size_t limit) {
     std::string text = "digraph {\n";
     for (const auto &node : snapshot.nodes) {
         const std::string name = "_" + std::to_string(node.id);
-        std::string body, value;
-        // The description of the body type that macOS gives an attribute set from outside.
-        if ((node.typeFlags & OAGAttributeTypeFlagsExternal) != 0) body = "External value";
-        else if (!describe(node.bodyType, node.body, true, body)) body = type_name(node.bodyType);
-        text += "  " + name + "[label=\"" + std::to_string(node.id) + ": " + limited(body, limit);
-        if (describe(node.valueType, node.value, false, value)) text += " \u2192 " + limited(value, limit);
+        text += "  " + name + "[label=\"" + std::to_string(node.id) + ": " + body_description(node, limit);
+        std::string value;
+        if (value_description(node, limit, value)) text += " \u2192 " + value;
         text += "\"";
         if (node.updating) text += " fillcolor=cyan";
         const std::string style = node.hasValue ? "bold" : "dashed";
