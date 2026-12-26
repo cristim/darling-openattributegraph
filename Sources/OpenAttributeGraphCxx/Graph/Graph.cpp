@@ -7,6 +7,11 @@
 #include <OpenAttributeGraph/OAGGraphDescription.h>
 #include <dispatch/dispatch.h>
 #include <pthread.h>
+#if OAG_TARGET_OS_DARWIN
+#include <mach/mach_time.h>
+#else
+#include <time.h>
+#endif
 
 pthread_key_t OAG::Graph::_current_update_key;
 
@@ -33,6 +38,17 @@ namespace {
 void *frame_of(void *value) {
     return reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(value) & ~static_cast<uintptr_t>(1));
 }
+
+uint64_t now() {
+#if OAG_TARGET_OS_DARWIN
+    return mach_absolute_time();
+#else
+    // GUESS: the clock where there is no mach time, in nanoseconds.
+    timespec time;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    return static_cast<uint64_t>(time.tv_sec) * 1000000000 + time.tv_nsec;
+#endif
+}
 }
 
 // Without a graph too: an evaluation under a hidden update records its own inputs.
@@ -49,6 +65,11 @@ _previous(pthread_getspecific(current_key())) {
 
 OAG::Graph::UpdateScope::~UpdateScope() OAG_NOEXCEPT {
     pthread_setspecific(current_key(), _previous);
+}
+
+bool OAG::Graph::deadline_passed() OAG_NOEXCEPT {
+    auto *scope = static_cast<const UpdateScope *>(frame_of(pthread_getspecific(current_key())));
+    return scope != nullptr && scope->_graph != nullptr && now() >= scope->_graph->earliest_deadline();
 }
 
 bool OAG::Graph::updates_are_hidden() OAG_NOEXCEPT {

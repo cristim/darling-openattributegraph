@@ -48,8 +48,8 @@ public:
         ClosureFunction<void> _update_callback;
         // An update was asked for and no transaction of the graph has started since.
         std::atomic<uint64_t> _needsUpdate;
-        uint32_t unknown2;
-        uint32_t unknown3;
+        // In mach time; UINT64_MAX is none.
+        std::atomic<uint64_t> _deadline;
         bool _isInvalid;
     public:
         static Context &from_cf(OAGGraphRef graph) OAG_NOEXCEPT;
@@ -66,6 +66,14 @@ public:
 
         bool needs_update() const OAG_NOEXCEPT {
             return _needsUpdate != 0;
+        }
+
+        uint64_t get_deadline() const OAG_NOEXCEPT {
+            return _deadline;
+        }
+
+        void set_deadline(uint64_t deadline) OAG_NOEXCEPT {
+            _deadline = deadline;
         }
         
         OAG_INLINE OAG_CONSTEXPR
@@ -159,6 +167,9 @@ public:
     DestructionQueue destruction;
 
     bool has_contexts() const OAG_NOEXCEPT;
+    uint64_t earliest_deadline() const OAG_NOEXCEPT;
+    // False outside an update.
+    static bool deadline_passed() OAG_NOEXCEPT;
 
     #if OAG_OBJC_FOUNDATION
     static CFTypeRef description(const Graph * _Nullable graph, NSDictionary* dic);

@@ -239,6 +239,19 @@ void OAGGraphSetNeedsUpdate(OAGGraphRef graph) {
     graph->context.set_needs_update();
 }
 
+// Also for an invalidated graph: Graph.withDeadline restores after its body invalidated it.
+void OAGGraphSetDeadline(OAGGraphRef graph, uint64_t deadline) {
+    graph->context.set_deadline(deadline);
+}
+
+uint64_t OAGGraphGetDeadline(OAGGraphRef graph) {
+    return graph->context.get_deadline();
+}
+
+bool OAGGraphHasDeadlinePassed() {
+    return OAG::Graph::deadline_passed();
+}
+
 // A subgraph invalidated while deferring is detached at once, and its attributes are destroyed at the end.
 bool OAGGraphBeginDeferringSubgraphInvalidation(OAGGraphRef graph) {
     if (graph->context.isInvalid()) {

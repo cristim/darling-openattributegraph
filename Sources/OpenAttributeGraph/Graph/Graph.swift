@@ -225,11 +225,15 @@ extension Graph {
         return body()
     }
 
+    /// Runs `body` with `deadline`, in mach time, as the deadline of this graph, then restores the previous one.
     public func withDeadline<V>(
-        _: UInt64,
-        _: () -> V
+        _ deadline: UInt64,
+        _ body: () -> V
     ) -> V {
-        preconditionFailure("TODO")
+        let previous = __OAGGraphGetDeadline(self)
+        __OAGGraphSetDeadline(self, deadline)
+        defer { __OAGGraphSetDeadline(self, previous) }
+        return body()
     }
 
     public func onInvalidation(_ callback: @escaping (AnyAttribute) -> Void) {

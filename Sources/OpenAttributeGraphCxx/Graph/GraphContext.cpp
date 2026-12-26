@@ -34,8 +34,7 @@ _id(OAGMakeUniqueID()),
 _invalidation_callback(nullptr),
 _update_callback(nullptr),
 _needsUpdate(0),
-unknown2(0),
-unknown3(0),
+_deadline(UINT64_MAX),
 _isInvalid(false) {
     pthread_mutex_lock(&contextsLock);
     graph._contexts.push_back(this);
@@ -90,6 +89,15 @@ void OAG::Graph::Context::set_needs_update() OAG_NOEXCEPT {
 bool OAG::Graph::has_contexts() const OAG_NOEXCEPT {
     pthread_mutex_lock(&contextsLock);
     const bool result = !_contexts.empty();
+    pthread_mutex_unlock(&contextsLock);
+    return result;
+}
+
+// Of the handles that share a graph, the earliest deadline counts.
+uint64_t OAG::Graph::earliest_deadline() const OAG_NOEXCEPT {
+    uint64_t result = UINT64_MAX;
+    pthread_mutex_lock(&contextsLock);
+    for (const Context *context : _contexts) result = std::min(result, context->get_deadline());
     pthread_mutex_unlock(&contextsLock);
     return result;
 }
