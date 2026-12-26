@@ -29,12 +29,15 @@ extern "C" void OAGSwiftDestroyBody(long index, void *body);
 extern "C" void OAGSwiftRetainRuleType(long index);
 extern "C" void OAGSwiftReleaseRuleType(long index);
 // Implemented with the subgraphs (OAGSubgraph.cpp).
+bool OAGSubgraphIsInvalidated(OAGSubgraphRef subgraph);
 OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph);
 
 namespace {
 thread_local OAGAttribute updatingAttribute = OAGAttributeNil;
 // The rule being updated was evaluated before and is evaluated again because an input of it changed.
 thread_local bool updatingAttributeWasStale = false;
+// The current subgraph when that evaluation started, only ever compared; null inside Subgraph.apply.
+thread_local const void *updatingSubgraph = nullptr;
 }
 
 OAGAttribute OAGGraphGetCurrentAttribute(void) {
@@ -42,11 +45,17 @@ OAGAttribute OAGGraphGetCurrentAttribute(void) {
 }
 
 // Used by the Swift side of this library (Graph.swift) when a rule runs through a main thread handler, possibly on
-// another thread: makes `attribute` the attribute being updated on the calling thread and returns the previous one.
-extern "C" OAGAttribute OAGGraphExchangeUpdatingAttribute(OAGAttribute attribute) {
-    const OAGAttribute previous = updatingAttribute;
-    updatingAttribute = attribute;
-    return previous;
+// another thread: makes `attribute` the attribute being updated on the calling thread and returns the previous one,
+// and swaps `subgraph` with the current subgraph recorded for it.
+extern "C" OAGAttribute OAGGraphExchangeUpdatingAttribute(OAGAttribute attribute, const void **subgraph) {
+    std::swap(updatingSubgraph, *subgraph);
+    return std::exchange(updatingAttribute, attribute);
+}
+
+// Used by Subgraph.apply (Subgraph.swift) with null, so that the applied subgraph owns what the body creates even if
+// it was already current. Returns the previous value to restore.
+extern "C" const void *OAGGraphExchangeUpdatingSubgraph(const void *subgraph) {
+    return std::exchange(updatingSubgraph, subgraph);
 }
 
 // True while a rule that has a value from an earlier evaluation is evaluated again because an input changed. Rules
@@ -139,9 +148,6 @@ struct StoredAttribute {
     // The subgraph of the attribute was invalidated: the attribute no longer takes part in subgraph updates and is
     // destroyed as soon as nothing is in use.
     bool subgraphInvalid = false;
-    // The subgraph of the attribute was released. Attributes outlive their subgraph here, and a rule that still reads
-    // one must not be handed the freed subgraph (or a new one allocated at the same address).
-    bool subgraphReleased = false;
     // `graph` was invalidated or released: the value is not kept when the attribute is destroyed.
     bool graphDestroyed = false;
     // Holds a value set from outside. Its body, if it does anything, runs only without a value or after an invalidation.
@@ -154,6 +160,9 @@ struct StoredAttribute {
     std::vector<std::pair<StoredAttribute *, ObservedGeneration *>> inputs;
     // What OAGGraphGetAttributeInfo hands out; created on first use and kept for the life of the attribute.
     OAGAttributeType *typeInfo = nullptr;
+    // The attribute is destroyed with this subgraph (see adopt_locked). Usually `subgraph`; offset and indirect
+    // attributes have none and report their source's.
+    OAGSubgraphRef ownerSubgraph = nullptr;
     // _destroySelf of the body was called.
     bool selfDestroyed = false;
     // The number of bytes an offset attribute covers, 0 if it was created without one.
@@ -736,8 +745,23 @@ void destroy_invalidated_locked(OAGAttribute keep) {
     destroyingAttributes = false;
 }
 
+// Called with attributeLock held, for a new attribute and the subgraph current at its creation. Inside a rule, a
+// subgraph applied since the evaluation started owns it. Otherwise the rule caches it, so it lives as long as the
+// rule, whoever caused the evaluation.
+void adopt_locked(StoredAttribute *entry, OAGSubgraphRef current) {
+    auto *rule = static_cast<const void *>(current) == updatingSubgraph ? findAttribute(updatingAttribute) : nullptr;
+    entry->ownerSubgraph = rule != nullptr ? rule->ownerSubgraph : current;
+    // An owner that was already invalidated never marks it. The rule's flag also covers a deallocated subgraph.
+    if ((rule != nullptr && rule->subgraphInvalid) ||
+        (entry->ownerSubgraph != nullptr && OAGSubgraphIsInvalidated(entry->ownerSubgraph))) {
+        entry->subgraphInvalid = true;
+        destructionPending = true;
+    }
+}
+
 OAGAttribute create_offset_attribute(OAGAttribute attribute, uint64_t offset, std::optional<uint64_t> size,
                                      OAGAttribute defaultSource = OAGAttributeNil) {
+    const OAGSubgraphRef current = OAGSubgraphGetCurrent();
     pthread_mutex_lock(&attributeLock);
     if (findAttribute(attribute) == nullptr && leftValues.count(attribute) == 0) {
         pthread_mutex_unlock(&attributeLock);
@@ -747,6 +771,7 @@ OAGAttribute create_offset_attribute(OAGAttribute attribute, uint64_t offset, st
                                       nullptr, nullptr, false, false, attribute, OAGAttributeNil, offset,
                                       0, nullptr, nullptr, nullptr, nullptr, defaultSource};
     entry->size = size.value_or(0);
+    adopt_locked(entry, current);
     registerAttribute(entry);
     pthread_mutex_unlock(&attributeLock);
     return entry->id;
@@ -762,6 +787,15 @@ void OAGAttributesBeginUse() {
 void OAGAttributesEndUse(OAGAttribute keep) {
     pthread_mutex_lock(&attributeLock);
     if (--attributeUses == 0 && destructionPending) destroy_invalidated_locked(keep);
+    pthread_mutex_unlock(&attributeLock);
+}
+
+void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph) {
+    pthread_mutex_lock(&attributeLock);
+    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+        if (entry->ownerSubgraph == subgraph) entry->ownerSubgraph = nullptr;
+        if (entry->subgraph == subgraph) entry->subgraph = entry->ownerSubgraph;
+    }
     pthread_mutex_unlock(&attributeLock);
 }
 
@@ -869,24 +903,12 @@ void OAGAttributesInvalidateSubgraphs(const std::vector<OAGSubgraphRef> &subgrap
     const std::unordered_set<OAGSubgraphRef> doomed(subgraphs.begin(), subgraphs.end());
     pthread_mutex_lock(&attributeLock);
     for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-        if (doomed.count(entry->subgraph) == 0) continue;
+        if (doomed.count(entry->ownerSubgraph) == 0) continue;
         entry->subgraphInvalid = true;
         destructionPending = true;
     }
     pthread_mutex_unlock(&attributeLock);
 }
-
-void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph) {
-    pthread_mutex_lock(&attributeLock);
-    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-        if (entry->subgraph != subgraph) continue;
-        entry->subgraph = nullptr;
-        entry->subgraphInvalid = true;
-        entry->subgraphReleased = true;
-    }
-    pthread_mutex_unlock(&attributeLock);
-}
-
 
 void OAGGraphAddInput(OAGAttribute attribute1, OAGAttribute attribute2, OAGInputOptions options, long token) {
     const OAG::AttributeID id = OAG::AttributeID(attribute1);
@@ -1063,6 +1085,7 @@ OAGAttribute OAGGraphCreateAttribute(long index, const void *body, const void * 
         entry->graphDestroyed = entry->graph == nullptr;
     }
     registerAttribute(entry);
+    adopt_locked(entry, subgraph);
     const OAGAttribute id = entry->id;
     pthread_mutex_unlock(&attributeLock);
     return id;
@@ -1163,12 +1186,15 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         const bool previousWasStale = updatingAttributeWasStale;
         updatingAttribute = attribute;
         updatingAttributeWasStale = wasStale;
+        const void *previousSubgraph = updatingSubgraph;
+        updatingSubgraph = OAGSubgraphGetCurrent();
         {
             const OAG::Graph::UpdateScope scope;
             OAGSwiftUpdateRule(entry->ruleIndex, entry->body, attribute);
         }
         updatingAttribute = previous;
         updatingAttributeWasStale = previousWasStale;
+        updatingSubgraph = previousSubgraph;
         pthread_mutex_lock(&attributeLock);
         entry->updating = false;
         entry->evaluated = true;
@@ -1429,8 +1455,7 @@ _Nullable OAGSubgraphRef OAGGraphGetAttributeSubgraph2(OAGAttribute attribute) {
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute);
     const OAGSubgraphRef subgraph = entry != nullptr ? entry->subgraph : nullptr;
-    // An attribute whose subgraph was released has none, rather than the subgraph of the attribute it belongs to.
-    const OAGAttribute parent = entry != nullptr && !entry->subgraphReleased ? entry->parent : OAGAttributeNil;
+    const OAGAttribute parent = entry != nullptr ? entry->parent : OAGAttributeNil;
     pthread_mutex_unlock(&attributeLock);
     return subgraph != nullptr || parent == OAGAttributeNil ? subgraph : OAGGraphGetAttributeSubgraph2(parent);
 }
