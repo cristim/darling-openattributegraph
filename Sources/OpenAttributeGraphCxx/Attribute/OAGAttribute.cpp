@@ -190,6 +190,8 @@ struct ObservedGeneration {
     uint64_t heard = 0;
     // The latest read that handed the value out was one whose evaluation is not counted in `updates`.
     bool uncounted = false;
+    // Added with OAGGraphRegisterDependency: gone after the first evaluation that neither registers nor reads it.
+    bool registered = false;
     // The smallest identifier it was read by in the latest update of the owner that read it: where a search puts it.
     OAGAttribute leastReadAs = OAGAttributeNil;
     uint64_t leastUpdate = 0;
@@ -651,15 +653,15 @@ bool depends_on(StoredAttribute *entry, const StoredAttribute *rule) {
     return false;
 }
 
-// Called with attributeLock held, after an evaluation of the rule. A rule that heard of a change of an input and did
-// not read it may have given that input up. It is dropped only if it depends on the rule: the two would make each other
-// stale for ever. Any other stays, as the rule may act on the change without reading.
+// Called with attributeLock held, after an evaluation of the rule. A registration lasts one. A rule that heard of a
+// change of an input and did not read it may have given that input up. It is dropped only if it depends on the rule:
+// the two would make each other stale for ever. Any other stays, as the rule may act on the change without reading.
 void drop_given_up_inputs(StoredAttribute *rule) {
     auto &inputs = rule->inputs;
     inputs.erase(std::remove_if(inputs.begin(), inputs.end(), [rule](const auto &record) {
         auto [input, observer] = record;
-        if (observer->explicitInput || observer->heard != rule->update || observer->handed == rule->update) return false;
-        if (!depends_on(input, rule)) return false;
+        if (observer->explicitInput || observer->handed == rule->update) return false;
+        if (!observer->registered && (observer->heard != rule->update || !depends_on(input, rule))) return false;
         auto **cursor = &input->observers;
         while (*cursor != observer) cursor = &(*cursor)->next;
         *cursor = observer->next;
@@ -776,7 +778,9 @@ void set_source_locked(StoredAttribute *indirect, OAGAttribute source) {
 // up only now: a deinitializer may have released it, which clears the pointer.
 void notify_invalidation(OAGAttribute attribute) {
     // GUESS: a callback outside any rule changes nothing here. No trigger of the host was found on macOS.
-    if (updatingAttribute != OAGAttributeNil && !updatingCallbackOnly) return;
+    // WithoutUpdate hides the running rule, not that it runs.
+    const bool inRule = updatingAttribute != OAGAttributeNil || OAG::Graph::updates_are_hidden();
+    if (inRule && !updatingCallbackOnly) return;
     pthread_mutex_lock(&attributeLock);
     const auto *entry = resolve_locked(attribute);
     const OAGGraphRef graph = entry != nullptr ? entry->graph : nullptr;
@@ -1882,10 +1886,11 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         entry->updating = false;
         entry->evaluated = true;
         clear_marks_above(entry);
-        drop_given_up_inputs(entry);
         if (cancelled) {
             leave_cancelled_locked(entry);
         } else {
+            // A cancelled run may not have got to its reads and registrations, so it gives up none.
+            drop_given_up_inputs(entry);
             entry->selfModified = false;
         }
         // Ending the use runs destroy() and deinitializers, which may take the value away: evaluate again then, and
@@ -1927,6 +1932,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
             // One running on another thread counts as running here.
             if (owner->updating) {
                 observer->readItself = owner->update;
+                observer->registered = false;
                 observer->known.observe(entry->generation, owner->update);
                 if (observer->read.observe(entry->generation, owner->update)) flags = OAGChangedValueFlagsChanged;
             } else if (observer->read.generation != entry->generation) {
@@ -2017,6 +2023,36 @@ bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type)
     // Hosts that need an update after setValue call graphDidChange themselves (ViewGraph.setSize etc.);
     // invalidateValue and mutateAttribute(invalidating:) still notify.
     return true;
+}
+
+// The rule gets an input as by a read, but nothing is evaluated or handed out now.
+void OAGGraphRegisterDependency(OAGAttribute attribute) {
+    if (updatingAttribute == OAGAttributeNil || updatingAttribute == attribute) {
+        OAG::precondition_failure("cannot register a dependency outside an update, or on the attribute being updated");
+    }
+    // GUESS: where reads are hidden there is no one to register for.
+    const OAGAttribute reader = current_reader();
+    pthread_mutex_lock(&attributeLock);
+    if (auto *owner = findAttribute(reader)) {
+        for_each_input_locked(attribute, [&](StoredAttribute *entry) {
+            auto *observer = findOrAddObserver(entry, owner, attribute);
+            observer->registered = true;
+            observer->handed = owner->update;
+            // An idle rule has not seen the change: its next run must still find it.
+            if (owner->updating) observer->known.observe(entry->generation, owner->update);
+        });
+    }
+    pthread_mutex_unlock(&attributeLock);
+}
+
+// Unlike OAGGraphClearUpdate, this also hides which attribute is being updated. The current subgraph stays.
+void OAGGraphWithoutUpdate(void (*function)(const void *context OAG_SWIFT_CONTEXT) OAG_SWIFT_CC(swift),
+                           const void *context) {
+    const void *update = OAGGraphClearUpdate();
+    const OAGAttribute previous = std::exchange(updatingAttribute, OAGAttributeNil);
+    function(context);
+    updatingAttribute = previous;
+    OAGGraphSetUpdate(update);
 }
 
 const OAGValue OAGGraphGetInputValue(OAGAttribute attribute, OAGAttribute inputAttribute, OAGValueOptions options, const OAGTypeID type) {
@@ -2408,6 +2444,8 @@ bool OAGGraphAnyInputsChanged(const OAGAttribute *excluded_inputs, size_t count)
         return false;
     }
     for (const auto &[entry, observer] : inputs_locked(owner, excluded_inputs, count)) {
+        // A registration does not evaluate, also not here.
+        if (observer->registered && !entry->hasValue) continue;
         stale.emplace_back(entry->id, reinterpret_cast<OAGTypeID>(entry->type));
     }
     pthread_mutex_unlock(&attributeLock);
@@ -2420,8 +2458,11 @@ bool OAGGraphAnyInputsChanged(const OAGAttribute *excluded_inputs, size_t count)
     pthread_mutex_lock(&attributeLock);
     // The rule is running or in OAGGraphWithUpdate, and the use of either keeps `owner`.
     for (const auto &[entry, observer] : inputs_locked(owner, excluded_inputs, count)) {
+        // A registered input that never ran has no generation to compare: as on macOS it is news.
+        if (observer->registered && !entry->hasValue) {
+            changed = true;
         // A rule that is not running has not seen the change: its next evaluation must still find it.
-        if (!owner->updating) {
+        } else if (!owner->updating) {
             changed = changed || observer->known.generation != entry->generation;
         } else if (observer->known.observe(entry->generation, owner->update)) {
             observer->heard = owner->update;

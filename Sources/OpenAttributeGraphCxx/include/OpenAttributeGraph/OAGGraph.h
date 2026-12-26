@@ -100,6 +100,16 @@ OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 const void * _Nullable OAGGraphClearUpdate(void) OAG_SWIFT_NAME(OAGGraphRef.clearUpdate());
 
+// Aborts outside an update and for the attribute being updated.
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+void OAGGraphRegisterDependency(OAGAttribute attribute);
+
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+void OAGGraphWithoutUpdate(void (*function)(const void * _Nullable context OAG_SWIFT_CONTEXT) OAG_SWIFT_CC(swift),
+                           const void * _Nullable context);
+
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 void OAGGraphSetNeedsUpdate(OAGGraphRef graph) OAG_SWIFT_NAME(OAGGraphRef.setNeedsUpdate(self:));
