@@ -49,6 +49,12 @@ private struct Probe: StatefulRule, ObservedAttribute {
     }
 }
 
+private final class Parts {
+    var attributes: [Attribute<Int>]
+
+    init(_ attributes: [Attribute<Int>]) { self.attributes = attributes }
+}
+
 private struct UnflaggedProbe: StatefulRule {
     typealias Value = Int
 
@@ -589,6 +595,22 @@ struct SubgraphDestructionTests {
         #expect(!doomed.isValid)
     }
 
+    @Test
+    func aWeakOffsetOfADestroyedSourceIsNil() {
+        let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
+        let doomed = makeSubgraph()
+        let whole = doomed.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let part = live.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        let weakPart = WeakAttribute(part)
+        #expect(weakPart.wrappedValue == 1)
+
+        doomed.invalidate()
+        #expect(weakPart.attribute == nil)
+        #expect(weakPart.wrappedValue == nil)
+        #expect(!part.setValue(2))
+    }
+
     #if os(Linux) || os(macOS)
     @Test
     func aStrongReadOfARuleDestroyedWithoutAValueAbortsAfterwards() async {
@@ -659,5 +681,270 @@ struct SubgraphDestructionTests {
             #expect(held != nil)
         }
         #expect(held == nil)
+    }
+
+    @Test
+    func aMemberReadThroughALiveAndADestroyedOffsetStaysAnInput() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let kept = live.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        let gone = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        let parts = Parts([kept, gone])
+        let rule = live.apply { Attribute(Reading { parts.attributes.reduce(0) { $0 + $1.value } }) }
+        #expect(rule.value == 2)
+        parts.attributes = [kept]
+        doomed.invalidate()
+        whole.value = Pair(first: 5, second: Token())
+        #expect(rule.value == 5)
+    }
+
+    @Test
+    func aDestroyedOffsetOrIndirectAttributeReadsItsLiveSource() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let part = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        let indirect = doomed.apply { IndirectAttribute(source: part) }
+        var changes: [Bool] = []
+        let reader = live.apply {
+            Attribute(Reading {
+                let (value, changed) = part.changedValue()
+                changes.append(changed)
+                return value
+            })
+        }
+        #expect(reader.value == 1)
+        doomed.invalidate()
+        reader.invalidateValue()
+        #expect(reader.value == 1)
+        whole.value = Pair(first: 2, second: Token())
+        #expect(reader.value == 2)
+        #expect(changes == [true, false, true])
+        #expect(indirect.value == 2)
+        #expect(AnyWeakAttribute(part.identifier).attribute == nil)
+    }
+
+    @Test
+    func offsetAndIndirectAttributesReadThroughADestroyedOffset() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let gone = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        let before = live.apply { gone.unsafeOffset(at: 0, as: Int.self) }
+        let indirect = live.apply { IndirectAttribute(source: gone) }
+        let rule = live.apply { Attribute(Reading { before.value + indirect.value }) }
+        #expect(rule.value == 2)
+        doomed.invalidate()
+        let after = live.apply { gone.unsafeOffset(at: 0, as: Int.self) }
+        whole.value = Pair(first: 2, second: Token())
+        #expect(rule.value == 4)
+        #expect(after.value == 2)
+    }
+
+    @Test
+    func aDestroyedOffsetStillNamesTheMemberToExclude() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let part = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        var changes: [Bool] = []
+        let rule = live.apply {
+            Attribute(Reading {
+                changes.append(Graph.anyInputsChanged(excluding: [part.identifier]))
+                return part.value
+            })
+        }
+        #expect(rule.value == 1)
+        doomed.invalidate()
+        whole.value = Pair(first: 2, second: Token())
+        #expect(rule.value == 2)
+        #expect(changes.last == false)
+    }
+
+    @Test
+    func aValueKeptAfterItsGraphWasInvalidatedIsReleasedWithTheGraph() {
+        weak var held: Token?
+        do {
+            let graph = Graph()
+            let subgraph = Subgraph(graph: graph)
+            withExtendedLifetime((graph, subgraph)) {
+                graph.invalidate()
+                let token = Token()
+                held = token
+                _ = subgraph.apply { Attribute(value: token) }
+                // The end of an evaluation destroys what was created in the invalidated subgraph.
+                let other = makeSubgraph()
+                _ = other.apply { Attribute(Reading { 1 }).value }
+            }
+            #expect(held != nil)
+        }
+        #expect(held == nil)
+    }
+
+    @Test
+    func anIndirectAttributeRefusesASourceThatReadsItThroughADestroyedOffset() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let source = live.apply { Attribute(value: 1) }
+        let indirect = live.apply { IndirectAttribute(source: source) }
+        let gone = doomed.apply { indirect.attribute.unsafeOffset(at: 0, as: Int.self) }
+        doomed.invalidate()
+        indirect.source = gone
+        #expect(indirect.source.identifier == source.identifier)
+        source.value = 2
+        #expect(indirect.value == 2)
+    }
+
+    @Test
+    func retargetingAnIndirectAttributeThatReadsThroughADestroyedOffsetReachesItsReaders() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let source = live.apply { Attribute(value: 1) }
+        let other = live.apply { Attribute(value: 5) }
+        let gone = doomed.apply { source.unsafeOffset(at: 0, as: Int.self) }
+        let indirect = live.apply { IndirectAttribute(source: gone) }
+        let reader = live.apply { Attribute(Reading { indirect.value }) }
+        doomed.invalidate()
+        #expect(reader.value == 1)
+        indirect.source = other
+        #expect(reader.value == 5)
+    }
+
+    @Test
+    func aReaderOfADestroyedIndirectAttributeStillHearsItsSource() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let source = live.apply { Attribute(value: 1) }
+        let indirect = doomed.apply { IndirectAttribute(source: source) }
+        let reader = live.apply { Attribute(Reading { indirect.value }) }
+        let both = live.apply { Attribute(Reading { source.value + indirect.value }) }
+        var runs = 0
+        let added = live.apply {
+            Attribute(Reading {
+                runs += 1
+                return 0
+            })
+        }
+        _ = added.value
+        added.addInput(indirect.identifier, token: 0)
+        _ = added.value
+        #expect(reader.value == 1)
+        #expect(both.value == 2)
+        let before = runs
+        doomed.invalidate()
+        source.value = 2
+        #expect(reader.value == 2)
+        #expect(both.value == 4)
+        _ = added.value
+        #expect(runs == before + 1)
+    }
+
+    @Test
+    func aPartThroughADestroyedOffsetCanBeSetAndKnowsItsGraph() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let gone = doomed.apply { whole.unsafeOffset(at: 0, as: Int.self) }
+        let part = live.apply { gone.unsafeOffset(at: 0, as: Int.self) }
+        doomed.invalidate()
+        #expect(part.hasValue)
+        #expect(part.valueState.contains(.valueExists))
+        #expect(part.graph === graph)
+        #expect(part.setValue(9))
+        #expect(whole.value.first == 9)
+        #expect(part.value == 9)
+    }
+
+    @Test
+    func invalidatingThroughADestroyedOffsetRunsTheSourceAgain() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        var runs = 0
+        let source = live.apply {
+            Attribute(Reading {
+                runs += 1
+                return runs
+            })
+        }
+        let gone = doomed.apply { source.unsafeOffset(at: 0, as: Int.self) }
+        let part = live.apply { gone.unsafeOffset(at: 0, as: Int.self) }
+        #expect(part.value == 1)
+        doomed.invalidate()
+        part.invalidateValue()
+        #expect(part.value == 2)
+    }
+
+    @Test
+    func aPartOfAKeptValueHasAValueAndCannotBeSet() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let kept = doomed.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let gone = doomed.apply { kept.unsafeOffset(at: 0, as: Int.self) }
+        let part = live.apply { gone.unsafeOffset(at: 0, as: Int.self) }
+        doomed.invalidate()
+        #expect(part.hasValue)
+        #expect(part.valueState.contains(.valueExists))
+        #expect(part.graph === graph)
+        #expect(!part.setValue(9))
+        #expect(part.value == 1)
+        #expect(!kept.hasValue)
+    }
+
+    @Test
+    func settingAnIndirectAttributeLetsItsDependencyReplaceADestroyedSource() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let target = live.apply { Attribute(value: 1) }
+        let unread = doomed.apply { Attribute(Reading { 7 }) }
+        let indirect = live.apply { IndirectAttribute(source: unread) }
+        indirect.dependency = live.apply {
+            Attribute(Reading {
+                indirect.source = target
+                return 0
+            }).identifier
+        }
+        doomed.invalidate()
+        #expect(indirect.attribute.setValue(9))
+        #expect(target.value == 9)
+    }
+
+    @Test
+    func anIndirectAttributeWhoseOriginalSourceReadsItDoesNotFallBack() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let source = live.apply { Attribute(value: 1) }
+        let other = live.apply { IndirectAttribute(source: source) }
+        let indirect = live.apply { IndirectAttribute(source: other.attribute) }
+        indirect.source = doomed.apply { Attribute(value: 41) }
+        other.source = indirect.attribute
+        #expect(other.value == 41)
+        doomed.invalidate()
+        #expect(indirect.value == 41)
+        #expect(other.value == 41)
+    }
+
+    // Never evaluated, so there is no value a strong read of it could give.
+    @Test
+    func aDestroyedDependencyIsSkipped() {
+        let live = makeSubgraph()
+        let doomed = makeSubgraph()
+        defer { withExtendedLifetime((live, doomed)) {} }
+        let indirect = live.apply { IndirectAttribute(source: Attribute(value: 7)) }
+        indirect.dependency = doomed.apply { Attribute(Reading { 0 }).identifier }
+        doomed.invalidate()
+        #expect(indirect.value == 7)
     }
 }
