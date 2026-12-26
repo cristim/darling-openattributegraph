@@ -175,6 +175,14 @@ private func list(_ dictionary: NSDictionary?, _ key: String) -> [NSDictionary] 
     dictionary?[key] as? [NSDictionary] ?? []
 }
 
+private func temporaryFile(_ name: String) -> Data {
+    FileManager.default.contents(atPath: (NSTemporaryDirectory() as NSString).appendingPathComponent(name)) ?? Data()
+}
+
+private func archivedGraphs(_ json: Data) -> [NSDictionary] {
+    list((try? JSONSerialization.jsonObject(with: json)) as? NSDictionary, "graphs")
+}
+
 private func inputs(_ dictionary: NSDictionary?) -> [NSDictionary] {
     dictionary?["inputs"] as? [NSDictionary] ?? []
 }
@@ -492,6 +500,42 @@ struct GraphDescriptionTests {
         #expect(ids(nil, ["all_graphs": true]).contains(second))
         other.invalidate()
         #expect(!ids(nil, ["all_graphs": true]).contains(second))
+    }
+
+    @Test
+    func archivesAreGzippedByDefaultAndPlainByName() {
+        let graph = Graph()
+        let other = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let attribute = subgraph.apply { Attribute(value: "a \"b\"\nc") }
+        let own = Int(graph.counter(for: .graphID))
+        let second = Int(other.counter(for: .graphID))
+        func value(_ graphs: [NSDictionary]) -> String? {
+            let entry = graphs.first { number($0, "id") == own }
+            return list(entry, "nodes").first?["value"] as? String
+        }
+
+        Graph.archiveJSON(name: nil)
+        let compressed = temporaryFile("graph.ag-gzon")
+        #expect(compressed.starts(with: [0x1f, 0x8b]))
+        if #available(macOS 10.15, iOS 13.0, tvOS 13.0, watchOS 6.0, *) {
+            // Between the ten bytes of the gzip header and the eight of its trailer is raw deflate data.
+            let json = try? (compressed.dropFirst(10).dropLast(8) as NSData).decompressed(using: .zlib)
+            let graphs = archivedGraphs(json.map { $0 as Data } ?? Data())
+            #expect(value(graphs) == "a \\\"b\\\"\nc")
+            #expect(graphs.contains { number($0, "id") == second })
+        }
+
+        "oag_without_values.json".withCString { Graph.archiveJSON(name: $0, excludeValues: true) }
+        let graphs = archivedGraphs(temporaryFile("oag_without_values.json"))
+        #expect(list(graphs.first { number($0, "id") == own }, "nodes").count == 1)
+        #expect(value(graphs) == nil)
+
+        graph.archiveJSON(name: "oag_one_graph")
+        let one = archivedGraphs(temporaryFile("oag_one_graph.ag-json"))
+        #expect(one.map { number($0, "id") } == [own])
+        #expect(value(one) == "a \\\"b\\\"\nc")
+        withExtendedLifetime((attribute, other)) {}
     }
 
     @Test

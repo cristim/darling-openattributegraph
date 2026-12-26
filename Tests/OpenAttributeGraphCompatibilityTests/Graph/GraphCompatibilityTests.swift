@@ -58,7 +58,7 @@ struct GraphCompatibilityTests {
     }
 
     #if canImport(Darwin)
-    @Test(.disabled(if: !compatibilityTestEnabled, "Not implemented on OAG"))
+    @Test
     func graphArchiveJSON() throws {
         struct Graphs: Codable {
             var version: Int

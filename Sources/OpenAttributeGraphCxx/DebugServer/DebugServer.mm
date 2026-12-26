@@ -370,6 +370,7 @@ void OAG::DebugServer::Connection::handler(void *_Nullable context) {
                                 }
                             }
                         }
+                        CFRelease(receive_data);
                     }
                 }
             }
@@ -393,10 +394,13 @@ CFDataRef _Nullable OAG::DebugServer::receive(Connection *, OAGDebugServerMessag
             if ([command isEqual:@"graph/description"]) {
                 NSMutableDictionary *mutableDic = [NSMutableDictionary dictionaryWithDictionary:dic];
                 mutableDic[(__bridge NSString *)OAGDescriptionFormat] = (__bridge NSString *)OAGDescriptionFormatDictionary;
+                // The command names no graph.
+                mutableDic[(__bridge NSString *)OAGDescriptionAllGraphs] = @YES;
                 CFTypeRef description = OAG::Graph::description(nullptr, mutableDic);
                 if (description) {
                     NSData *descriptionData = [NSJSONSerialization dataWithJSONObject:(__bridge id)description options:0 error:NULL];
-                    return (__bridge CFDataRef)descriptionData;
+                    // Outlives the pool: the caller releases what this returns.
+                    return (CFDataRef)CFBridgingRetain(descriptionData);
                 }
             } else if ([command isEqual:@"profiler/start"]) {
                 // FIXME: Simply return the command str for now

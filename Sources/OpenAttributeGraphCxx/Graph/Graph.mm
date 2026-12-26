@@ -16,7 +16,7 @@ void OAG::Graph::write_to_file(const Graph * _Nullable graph, const char * _Null
             (__bridge NSString *)OAGDescriptionIncludeValues: @((options & 1) == 0),
             (__bridge NSString *)OAGDescriptionAllGraphs: @(graph == nil)
         };
-        NSString *description = (__bridge NSString *)Graph::description(graph, options_dict);
+        ::id description = (__bridge ::id)Graph::description(graph, options_dict);
         if (description == nil) {
             return;
         }
@@ -31,7 +31,8 @@ void OAG::Graph::write_to_file(const Graph * _Nullable graph, const char * _Null
         BOOL success = YES;
         if ([file_path.pathExtension isEqualToString:@"ag-gzon"]) {
             gzFile file = gzopen(file_path.fileSystemRepresentation, "wb");
-            if (file != NULL) {
+            success = file != NULL;
+            if (success) {
                 const char *bytes = (const char *)[data bytes];
                 NSUInteger remaining = [data length];
                 while (remaining != 0) {
