@@ -264,188 +264,66 @@ private func valueTaken(_ question: String, cancels: Bool) {
     }
 }
 
-/// A stale rule with a value, or one without a value, that nobody has read inside `outer` before.
-private func fresh(_ question: String, _ label: String, _ input: Attribute<Int>, hasValue: Bool, cancels: Bool = false) -> Attribute<Int> {
-    let made = canceller(question, label, input, cancels: { cancels && $0 == (hasValue ? 2 : 1) })
-    if hasValue { read(question, label, made) }
-    return made
-}
-
-/// `outer` has a value and runs again; `first` cancels (or outer itself does), then outer reads `second`.
-private func afterCancel(_ question: String, firstCancels: Bool, secondHasValue: Bool) {
+/// `outer` reads `flag`, and `a` while the flag is 1. Both change, the flag to 0.
+private func gated(_ question: String, flagIsARule: Bool, aFirst: Bool = false) {
     scene { _, _ in
+        let gate = Attribute(value: 1)
+        let flag = flagIsARule ? rule(question, "flag") { step, _ in step.store(gate.value) } : gate
         let input = Attribute(value: 1)
-        let trigger = Attribute(value: 1)
-        let first = fresh(question, "first", input, hasValue: true, cancels: firstCancels)
-        let second = fresh(question, "second", input, hasValue: secondHasValue)
+        let a = canceller(question, "a", input, cancels: { _ in false })
         let outer = rule(question, "outer") { step, n in
-            var sum = trigger.value
-            if n == 2 {
-                if firstCancels { sum += first.value } else { cancel() }
-                probe("\(question).cancelled", "outer wasCancelled=\(wasCancelled())")
-                sum += second.value
-                probe("\(question).second", "sum=\(sum) wasCancelled=\(wasCancelled())")
-            }
-            step.store(sum)
+            if aFirst, n == 1 { _ = a.value }
+            step.store(flag.value == 1 ? a.value : 0)
         }
         read(question, "outer", outer)
+        gate.value = 0
         input.value = 2
-        trigger.value = 2
         read(question, "outer", outer)
-        state(question, "first", first)
-        state(question, "second", second)
-        read(question, "outer", outer)
-    }
-}
-
-/// `body` runs on another thread while a rule with a value updates.
-private func elsewhere(_ question: String, _ body: @escaping () -> Void) {
-    scene { _, _ in
-        let input = Attribute(value: 1)
-        let a = rule(question, "a") { step, n in
-            let v = input.value
-            if n == 2 {
-                onThread(question) { body(); probe("\(question).there", "returned") }
-                probe("\(question).here", wasCancelled())
-            }
-            step.store(100 + v)
-        }
-        read(question, "a", a)
-        input.value = 2
-        read(question, "a", a)
-        read(question, "a", a)
-    }
-}
-
-private func setRule(_ question: String, cancels: Bool, stale: Bool) {
-    scene { _, _ in
-        let input = Attribute(value: 1)
-        let a = canceller(question, "a", input, cancels: { cancels && $0 == 2 })
-        read(question, "a", a)
-        if stale || cancels { input.value = 2 }
-        if cancels { read(question, "a", a) }
-        probe("\(question).set", a.setValue(50))
         state(question, "a", a)
+        input.value = 3
+        read(question, "outer", outer)
+        state(question, "a", a)
+    }
+}
+
+/// Deadlines on both handles of a shared pair, set in the given order; a rule of each asks.
+private func pair(_ question: String, _ own: UInt64, _ other: UInt64, ownFirst: Bool) {
+    scene { graph, _ in
+        let shared = Graph(shared: graph)
+        if ownFirst { setDeadline(own) }
+        setDeadline(other, handle(shared))
+        if !ownFirst { setDeadline(own) }
+        let subgraph = Subgraph(graph: shared)
+        let a = rule(question, "a") { step, _ in probe("\(question).own", passed()); step.store(1) }
+        let b = subgraph.apply { rule(question, "b") { step, _ in probe("\(question).shared", passed()); step.store(1) } }
         read(question, "a", a)
+        read(question, "b", b)
+        probe("\(question).values", "own=\(deadline()) shared=\(deadline(handle(shared)))")
+        withExtendedLifetime((shared, subgraph)) {}
     }
 }
 
 @MainActor
 @Suite(.enabled(if: compatibilityTestEnabled), .serialized)
 struct UpdateProbe {
-    // s1: what a rule that runs reads after a cancel, by itself or by an input.
-    @Test func g_s1_selfStale() { afterCancel("s1a", firstCancels: false, secondHasValue: true) }
-    @Test func g_s1_selfNew() { afterCancel("s1b", firstCancels: false, secondHasValue: false) }
-    @Test func g_s1_inputStale() { afterCancel("s1c", firstCancels: true, secondHasValue: true) }
-    @Test func g_s1_inputNew() { afterCancel("s1d", firstCancels: true, secondHasValue: false) }
+    @Test func g_t1_flagExternal() { gated("t1", flagIsARule: false) }
+    @Test func g_t2_flagRule() { gated("t2", flagIsARule: true) }
+    @Test func g_t3_aFirst() { gated("t3", flagIsARule: true, aFirst: true) }
 
-    // s2: calls outside an update, one each.
-    @Test func g_s2_wasCancelled() { scene { _, _ in probe("s2.wasCancelled", wasCancelled()) } }
-    @Test func g_s2_ifNeeded() { scene { _, _ in probe("s2.ifNeeded", cancelIfNeeded()) } }
-    @Test func g_s2_ifNeededPassed() { scene { _, _ in setDeadline(1); probe("s2.ifNeededPassed", cancelIfNeeded()) } }
-    @Test func g_s2_cancel() { scene { _, _ in cancel(); probe("s2.cancel", "returned") } }
+    @Test func g_t4_ownPastFirst() { pair("t4a", 1, farAway, ownFirst: true) }
+    @Test func g_t4_ownPastLast() { pair("t4b", 1, farAway, ownFirst: false) }
+    @Test func g_t4_sharedPastFirst() { pair("t4c", farAway, 1, ownFirst: false) }
+    @Test func g_t4_sharedPastLast() { pair("t4d", farAway, 1, ownFirst: true) }
 
-    // s3: calls in a RuleContext closure with no rule running, and in an onUpdate callback.
-    @Test func g_s3_context() {
+    // t5: a first run that is cancelled and has read nothing.
+    @Test func g_t5_nothingRead() {
         scene { _, _ in
-            let a = canceller("s3", "a", Attribute(value: 1), cancels: { _ in false })
-            read("s3", "a", a)
-            AnyRuleContext(attribute: a.identifier).update {
-                probe("s3.before", wasCancelled())
-                cancel()
-                probe("s3.after", wasCancelled())
+            let a = rule("t5", "a") { step, n in
+                step.store(n)
+                if n == 1 { cancel() }
             }
-            read("s3", "a", a)
-        }
-    }
-
-    // s4: calls from another thread, one each.
-    @Test func g_s4_wasCancelled() { elsewhere("s4w") { probe("s4w.there", wasCancelled()) } }
-    @Test func g_s4_cancel() { elsewhere("s4c") { cancel() } }
-    @Test func g_s4_ifNeeded() { elsewhere("s4i") { probe("s4i.there", cancelIfNeeded()) } }
-
-    // s5: setting the value of a rule from outside: clean, stale, and cancelled.
-    @Test func g_s5_clean() { setRule("s5c", cancels: false, stale: false) }
-    @Test func g_s5_stale() { setRule("s5s", cancels: false, stale: true) }
-    @Test func g_s5_cancelled() { setRule("s5x", cancels: true, stale: true) }
-
-    // s6: a rule in one graph of a shared pair, the deadline on the other.
-    @Test func g_s6_shared() {
-        scene { graph, _ in
-            let shared = Graph(shared: graph)
-            setDeadline(1, handle(shared))
-            probe("s6.values", "own=\(deadline()) shared=\(deadline(handle(shared)))")
-            let input = Attribute(value: 1)
-            let a = rule("s6", "a") { step, _ in
-                probe("s6.a", "passed=\(passed()) ifNeeded=\(cancelIfNeeded())")
-                step.store(input.value)
-            }
-            let subgraph = Subgraph(graph: shared)
-            let b = subgraph.apply {
-                rule("s6", "b") { step, _ in
-                    probe("s6.b", "passed=\(passed()) ifNeeded=\(cancelIfNeeded())")
-                    step.store(input.value)
-                }
-            }
-            read("s6", "a", a)
-            read("s6", "b", b)
-            withExtendedLifetime((shared, subgraph)) {}
-        }
-    }
-
-    // s7: a rule without a value but with recorded inputs, one of which cancels.
-    @Test func g_s7_valueGone() {
-        scene { _, _ in
-            let input = Attribute(value: 1)
-            let inner = canceller("s7", "inner", input)
-            let second = canceller("s7", "second", input, cancels: { _ in false })
-            let outer = rule("s7", "outer") { step, _ in step.store(inner.value + second.value) }
-            read("s7", "outer", outer)
-            input.value = 2
-            outer.invalidateValue()
-            state("s7", "outer", outer)
-            read("s7", "outer", outer)
-            state("s7", "second", second)
-            read("s7", "outer", outer)
-        }
-    }
-
-    // s8: a subgraph update over readers of a cancelled rule, and again after the input changed.
-    @Test func g_s8_subgraph() {
-        scene { _, subgraph in
-            let input = Attribute(value: 1)
-            let b = canceller("s8", "b", input)
-            let x = rule("s8", "x") { step, _ in step.store(b.value) }
-            let y = rule("s8", "y") { step, _ in step.store(x.value) }
-            let c = canceller("s8", "c", input, cancels: { _ in false })
-            let all = [("b", b), ("x", x), ("y", y), ("c", c)]
-            for (_, attribute) in all {
-                attribute.flags = AnyAttribute.Flags(rawValue: 1)
-                _ = attribute.value
-            }
-            for value in 2 ... 3 {
-                input.value = value
-                probe("s8.update", value)
-                subgraph.update(flags: AnyAttribute.Flags(rawValue: 1))
-                for (label, attribute) in all { state("s8", label, attribute) }
-                probe("s8.dirty", subgraph.isDirty(flags: AnyAttribute.Flags(rawValue: 1)))
-            }
-        }
-    }
-
-    // s9: a clean second reader of a rule that is cancelled without its input having been set.
-    @Test func g_s9_otherReader() {
-        scene { _, _ in
-            let input = Attribute(value: 1)
-            let a = canceller("s9", "a", input, cancels: { $0 == 2 })
-            let r = rule("s9", "r") { step, _ in step.store(a.value) }
-            read("s9", "r", r)
-            a.identifier.invalidateValue()
-            read("s9", "a", a)
-            state("s9", "r", r)
-            read("s9", "r", r)
-            read("s9", "a", a)
-            read("s9", "r", r)
+            read("t5", "a", a)
+            read("t5", "a", a)
         }
     }
 }
