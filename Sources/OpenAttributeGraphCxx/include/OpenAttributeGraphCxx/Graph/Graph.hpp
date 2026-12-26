@@ -110,8 +110,11 @@ public:
     
     // MARK: - pthread related
     
-    OAG_INLINE OAG_CONSTEXPR
+    static void make_keys() OAG_NOEXCEPT;
+
+    OAG_INLINE
     const static pthread_key_t& current_key() OAG_NOEXCEPT {
+        make_keys();
         return _current_update_key;
     }
 
