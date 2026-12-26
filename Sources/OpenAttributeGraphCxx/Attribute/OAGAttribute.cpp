@@ -854,6 +854,10 @@ bool OAGAttributesBeginDeferral(OAG::Graph &graph) {
 }
 
 void OAGAttributesEndDeferral(OAG::Graph &graph) {
+    pthread_mutex_lock(&attributeLock);
+    const bool deferring = graph.deferringSubgraphInvalidation;
+    pthread_mutex_unlock(&attributeLock);
+    if (!deferring) return;
     // Ending the use destroys what waited.
     const OAG::AttributeUse use;
     pthread_mutex_lock(&attributeLock);
