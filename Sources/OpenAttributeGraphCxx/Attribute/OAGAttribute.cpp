@@ -24,6 +24,7 @@ extern "C" const void *OAGSwiftRuleValueMetadata(long index);
 extern "C" const void *OAGSwiftRuleBodyMetadata(long index);
 extern "C" uint32_t OAGSwiftRuleFlags(long index);
 extern "C" void OAGSwiftUpdateRule(long index, void *body, OAGAttribute attribute);
+extern "C" void OAGSwiftDestroyBody(long index, void *body);
 // Implemented with the subgraphs (OAGSubgraph.cpp).
 OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph);
 
@@ -132,7 +133,8 @@ struct StoredAttribute {
     // The rule ran since the attribute was created or its value was last invalidated, whether or not it produced a
     // value. Together with needsEvaluation it tells a subgraph update which flagged attributes still have to run.
     bool evaluated = false;
-    // The subgraph of the attribute was invalidated: the attribute no longer takes part in subgraph updates.
+    // The subgraph of the attribute was invalidated: the attribute no longer takes part in subgraph updates, and
+    // its body is destroyed as soon as nothing is in use.
     bool subgraphInvalid = false;
     // The subgraph of the attribute was released. Attributes outlive their subgraph here, and a rule that still reads
     // one must not be handed the freed subgraph (or a new one allocated at the same address).
@@ -147,6 +149,8 @@ struct StoredAttribute {
     std::vector<std::pair<StoredAttribute *, ObservedGeneration *>> inputs;
     // What OAGGraphGetAttributeInfo hands out; created on first use and kept for the life of the attribute.
     OAGAttributeType *typeInfo = nullptr;
+    // _destroySelf of the body was called.
+    bool selfDestroyed = false;
     // The number of bytes an offset attribute covers, 0 if it was created without one.
     uint64_t size = 0;
 };
@@ -155,6 +159,8 @@ pthread_mutex_t attributeLock = PTHREAD_MUTEX_INITIALIZER;
 StoredAttribute *attributes = nullptr;
 // Running rule evaluations and callbacks, on all threads.
 uint32_t attributeUses = 0;
+bool destructionPending = false;
+bool destroyingAttributes = false;
 uint64_t updateCount = 0;
 // Attributes are never removed and their ids are consecutive multiples of kAttributeIDStride, so a lookup, which
 // every read and write does, is an index into this table. Slot 0 belongs to no attribute.
@@ -328,7 +334,7 @@ void invalidateObservers(StoredAttribute *source, bool stored = false) {
 // Called with attributeLock held. True if the next read of the attribute runs its rule.
 bool is_stale_locked(const StoredAttribute *entry) {
     return (!entry->hasValue || entry->needsEvaluation) && entry->ruleIndex != 0 && entry->body != nullptr &&
-        !entry->updating;
+        !entry->updating && !entry->selfDestroyed;
 }
 
 // Called with attributeLock held. A rule gives up its value and produces a new one on the next read. An external
@@ -511,6 +517,45 @@ void notify_invalidation(OAGAttribute attribute) {
     if (graph != nullptr && !graph->context.isInvalid()) graph->context.notify_invalidation(attribute);
 }
 
+// Called with attributeLock held. True if the attribute, or a source it reads through, waits to be destroyed.
+bool is_invalidated_locked(OAGAttribute id) {
+    for (auto *entry = findAttribute(id); entry != nullptr; entry = findAttribute(entry->parent)) {
+        if (entry->subgraphInvalid) return true;
+    }
+    return false;
+}
+
+// Called with attributeLock held, which is released while Swift code runs (_destroySelf). That
+// code may invalidate more subgraphs; they are picked up here, and `destroyingAttributes` keeps it from re-entering.
+// Entries are never removed, so the pointers stay valid while the lock is released.
+void destroy_invalidated_locked(OAGAttribute keep) {
+    if (destroyingAttributes) return;
+    destroyingAttributes = true;
+    std::vector<StoredAttribute *> batch;
+    // `keep` is checked every round: destroy() may invalidate what it reads through.
+    while (attributeUses == 0 && destructionPending && !is_invalidated_locked(keep)) {
+        batch.clear();
+        // All bodies first, while the values of the invalidated attributes can still be read. One never evaluated cannot
+        // be read once its own destroy() has run.
+        for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+            if (!entry->subgraphInvalid || entry->selfDestroyed || entry->body == nullptr) continue;
+            batch.push_back(entry);
+        }
+        if (!batch.empty()) {
+            for (auto *entry : batch) {
+                // Set just before the call: until then another destroy() may still evaluate this body.
+                entry->selfDestroyed = true;
+                pthread_mutex_unlock(&attributeLock);
+                OAGSwiftDestroyBody(entry->ruleIndex, entry->body);
+                pthread_mutex_lock(&attributeLock);
+            }
+            continue;
+        }
+        destructionPending = false;
+    }
+    destroyingAttributes = false;
+}
+
 OAGAttribute create_offset_attribute(OAGAttribute attribute, uint64_t offset, std::optional<uint64_t> size,
                                      OAGAttribute defaultSource = OAGAttributeNil) {
     pthread_mutex_lock(&attributeLock);
@@ -536,7 +581,7 @@ void OAGAttributesBeginUse() {
 
 void OAGAttributesEndUse(OAGAttribute keep) {
     pthread_mutex_lock(&attributeLock);
-    --attributeUses;
+    if (--attributeUses == 0 && destructionPending) destroy_invalidated_locked(keep);
     pthread_mutex_unlock(&attributeLock);
 }
 
@@ -611,7 +656,9 @@ void OAGAttributesInvalidateSubgraphs(const std::vector<OAGSubgraphRef> &subgrap
     const std::unordered_set<OAGSubgraphRef> doomed(subgraphs.begin(), subgraphs.end());
     pthread_mutex_lock(&attributeLock);
     for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
-        if (doomed.count(entry->subgraph) != 0) entry->subgraphInvalid = true;
+        if (doomed.count(entry->subgraph) == 0) continue;
+        entry->subgraphInvalid = true;
+        destructionPending = true;
     }
     pthread_mutex_unlock(&attributeLock);
 }
@@ -846,17 +893,15 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         const OAGValue base = get_value(parent, readAs, recorder, options, parentType);
         return {base.value != nullptr ? static_cast<const char *>(base.value) + offset : nullptr, base.flags};
     }
-    const bool needsUpdate = entry != nullptr && is_stale_locked(entry);
-    const bool wasStale = needsUpdate && entry->hasValue;
-    if (needsUpdate) {
+    bool needsUpdate = entry != nullptr && is_stale_locked(entry);
+    while (needsUpdate) {
+        const bool wasStale = entry->hasValue;
         entry->updating = true;
         entry->previousUpdate = entry->update;
         entry->update = ++updateCount;
         entry->needsEvaluation = false;
         ++attributeUses;
-    }
-    pthread_mutex_unlock(&attributeLock);
-    if (needsUpdate) {
+        pthread_mutex_unlock(&attributeLock);
         const OAGAttribute previous = updatingAttribute;
         const bool previousWasStale = updatingAttributeWasStale;
         updatingAttribute = attribute;
@@ -871,12 +916,14 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         entry->updating = false;
         entry->evaluated = true;
         drop_given_up_inputs(entry);
+        // Ending the use runs destroy() and deinitializers, which may take the value away: evaluate again then. Not a
+        // rule that its own run left stale, as one without output: that would never end.
+        const bool leftStale = is_stale_locked(entry);
         pthread_mutex_unlock(&attributeLock);
+        OAGAttributesEndUse(attribute);
+        pthread_mutex_lock(&attributeLock);
+        needsUpdate = !leftStale && is_stale_locked(entry);
     }
-    // Before the lookup below, so that it sees what the destruction left.
-    if (needsUpdate) OAGAttributesEndUse(attribute);
-    pthread_mutex_lock(&attributeLock);
-    entry = findAttribute(attribute);
     // Attribute.unsafeBitCast intentionally reads a single-field wrapper using the
     // field's metadata (for example ReferenceDateModifier as Date?). Keep the
     // allocation bound even when the metadata identities differ.

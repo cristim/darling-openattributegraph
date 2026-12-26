@@ -110,6 +110,14 @@ func OAGSwiftUpdateRule(_ index: Int, _ body: UnsafeMutableRawPointer, _ attribu
     }
 }
 
+@_cdecl("OAGSwiftDestroyBody")
+func OAGSwiftDestroyBody(_ index: Int, _ body: UnsafeMutableRawPointer) {
+    let type = graphRuleType(index).body
+    if type._hasDestroySelf {
+        type._destroySelf(body)
+    }
+}
+
 /// The handler installed by `Graph.withMainThreadHandler(_:do:)` on the current thread.
 private final class MainThreadHandler {
     let graph: Graph
