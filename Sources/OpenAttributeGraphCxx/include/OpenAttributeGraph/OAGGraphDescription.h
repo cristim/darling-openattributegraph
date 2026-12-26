@@ -38,6 +38,11 @@ static const CFStringRef OAGDescriptionAllGraphs OAG_SWIFT_NAME(OAGGraphRef.desc
 
 #endif
 
+// Behind Graph.stackDescription(maxFrames:).
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+CFStringRef OAGGraphCopyStackDescription(long max_frames) CF_RETURNS_RETAINED;
+
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 void OAGGraphArchiveJSON(char const * _Nullable name) OAG_SWIFT_NAME(OAGGraphRef.archiveJSON(name:));

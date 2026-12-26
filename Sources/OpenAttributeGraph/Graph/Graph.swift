@@ -327,9 +327,22 @@ extension Graph {
     }
 }
 
-#if canImport(Darwin)
 import Foundation
-#endif
+
+extension Graph {
+    /// The rules that this thread is running, innermost first, with the inputs of the innermost. Empty outside one.
+    public static func stackDescription(maxFrames: Int) -> String {
+        #if canImport(ObjectiveC)
+        __OAGGraphCopyStackDescription(maxFrames) as NSString as String
+        #else
+        unsafeBitCast(__OAGGraphCopyStackDescription(maxFrames), to: NSString.self) as String
+        #endif
+    }
+
+    public static func printStack(maxFrames: Int) {
+        Swift.print(stackDescription(maxFrames: maxFrames))
+    }
+}
 
 extension Graph {
     public func archiveJSON(name: String?) {
