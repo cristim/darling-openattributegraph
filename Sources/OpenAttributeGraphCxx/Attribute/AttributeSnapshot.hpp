@@ -15,8 +15,11 @@ class metadata;
 }
 
 struct InputSnapshot {
-    // As the rule read it: maybe an offset or indirect attribute. The types are those of its source.
+    // As the rule read it: maybe an offset or indirect attribute. `node` is its source, whose types these are.
     OAGAttribute id;
+    OAGAttribute node;
+    // Of `id` in `node`.
+    uint64_t offset;
     const swift::metadata * _Nullable bodyType;
     const swift::metadata * _Nullable valueType;
     bool changed;
@@ -24,6 +27,8 @@ struct InputSnapshot {
 
 struct FrameSnapshot {
     OAGAttribute id;
+    // Graph::id of the rule.
+    uint64_t graph;
     const swift::metadata * _Nonnull bodyType;
     const swift::metadata * _Nonnull valueType;
     std::vector<InputSnapshot> inputs;
