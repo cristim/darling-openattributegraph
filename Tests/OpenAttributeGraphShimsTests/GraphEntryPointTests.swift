@@ -121,6 +121,28 @@ private struct Deferred: Rule {
     var value: Int { body() }
 }
 
+private struct ChangedRule: Rule {
+    var mark = 0
+    let runs: Runs
+
+    var value: Int {
+        runs.seen.append([bodyChanged])
+        return mark
+    }
+}
+
+private struct ChangedStatefulRule: StatefulRule {
+    typealias Value = Int
+
+    var mark = 0
+    let runs: Runs
+
+    mutating func updateValue() {
+        runs.seen.append([bodyChanged])
+        value = mark
+    }
+}
+
 private struct Visitor: AttributeBodyVisitor {
     var seen: [String] = []
     var seed: Int?
@@ -617,6 +639,25 @@ struct GraphEntryPointTests {
                 events.append("done")
             })
             #expect(events == ["body", "handler", "done"])
+        }
+    }
+
+    @Test
+    func theBodyCountsAsChangedInTheRunAfterAnInvalidatingMutation() {
+        scene { _, _ in
+            let runs = Runs()
+            let statefulRuns = Runs()
+            let rule = Attribute(ChangedRule(runs: runs))
+            let stateful = Attribute(ChangedStatefulRule(runs: statefulRuns))
+            #expect(rule.value == 0 && stateful.value == 0)
+            rule.mutateBody(as: ChangedRule.self, invalidating: true) { $0.mark = 1 }
+            stateful.mutateBody(as: ChangedStatefulRule.self, invalidating: true) { $0.mark = 1 }
+            #expect(rule.value == 1 && stateful.value == 1)
+            rule.invalidateValue()
+            stateful.invalidateValue()
+            #expect(rule.value == 1 && stateful.value == 1)
+            #expect(runs.seen == [[false], [true], [false]])
+            #expect(statefulRuns.seen == [[false], [true], [false]])
         }
     }
 }

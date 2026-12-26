@@ -92,6 +92,10 @@ extension Rule {
     public var context: RuleContext<Value> {
         RuleContext<Value>(attribute: attribute)
     }
+
+    // GUESS: what Apple compiles into its clients here is not measured, only the bit that the mutation sets.
+    @_alwaysEmitIntoClient
+    public var bodyChanged: Bool { AnyAttribute.current!.valueState.contains(.selfModified) }
 }
 
 // MARK: - Rule extension for Hashable Value
