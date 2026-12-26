@@ -96,6 +96,31 @@ private struct Counting: StatefulRule {
     }
 }
 
+private struct Registering: StatefulRule {
+    typealias Value = Int
+
+    let dependency: Attribute<Int>
+    var other: Attribute<Int>?
+    var registers: (Int) -> Bool = { _ in true }
+    let runs: Runs
+
+    mutating func updateValue() {
+        _ = other?.value
+        let run = runs.seen.count + 1
+        if registers(run) { __OAGGraphRegisterDependency(dependency.identifier) }
+        runs.seen.append([Graph.anyInputsChanged(excluding: [])])
+        value = run
+    }
+}
+
+@_silgen_name("OAGGraphWithoutUpdate")
+private func withoutUpdate(_ body: () -> Void)
+
+private struct Deferred: Rule {
+    let body: () -> Int
+    var value: Int { body() }
+}
+
 private struct Visitor: AttributeBodyVisitor {
     var seen: [String] = []
     var seed: Int?
@@ -377,6 +402,204 @@ struct GraphEntryPointTests {
             // It never ran, so it has no input that could make it stale.
             source.value = 20
             #expect(attribute.value == 3)
+        }
+    }
+
+    @Test
+    func aRegisteredDependencyIsAnInputThatWasNotEvaluated() {
+        scene { _, _ in
+            let input = Attribute(value: 1)
+            let other = Attribute(value: 1)
+            let dependency = Attribute(Doubled(source: input))
+            let runs = Runs()
+            let rule = Attribute(Registering(dependency: dependency, other: other, runs: runs))
+            #expect(rule.value == 1)
+            #expect(!dependency.hasValue)
+            input.value = 2
+            #expect(!rule.valueState.contains(.dirty))
+            other.value = 2
+            #expect(rule.value == 2)
+            input.value = 3
+            #expect(rule.value == 3)
+            #expect(runs.seen.last == [true])
+        }
+    }
+
+    @Test
+    func aRegistrationLastsOneEvaluation() {
+        scene { _, _ in
+            let input = Attribute(value: 1)
+            let other = Attribute(value: 1)
+            let dependency = Attribute(Doubled(source: input))
+            let rule = Attribute(Registering(dependency: dependency, other: other, registers: { $0 == 1 }, runs: Runs()))
+            #expect(rule.value == 1)
+            other.value = 2
+            #expect(rule.value == 2)
+            input.value = 2
+            #expect(!rule.valueState.contains(.dirty))
+        }
+    }
+
+    @Test
+    func aNewlyRegisteredInputIsNewsAlsoIfItNeverRan() {
+        scene { _, _ in
+            let input = Attribute(value: 1)
+            let dependency = Attribute(Doubled(source: input))
+            let runs = Runs()
+            let rule = Attribute(Registering(dependency: dependency, runs: runs))
+            #expect(rule.value == 1)
+            #expect(!dependency.hasValue)
+            input.value = 2
+            #expect(!rule.valueState.contains(.dirty))
+            #expect(rule.value == 1)
+            #expect(!dependency.hasValue)
+            // Stale for another reason, the rule runs its registered input first, and then nothing has changed.
+            rule.mutateBody(as: Registering.self, invalidating: true) { _ in }
+            #expect(rule.value == 2)
+            #expect(dependency.hasValue)
+            rule.mutateBody(as: Registering.self, invalidating: true) { _ in }
+            #expect(rule.value == 3)
+            #expect(runs.seen == [[true], [true], [false]])
+        }
+    }
+
+    /// The second run is started by a change of the registered or of a read input, and is cancelled.
+    @Test(arguments: [false, true], [false, true])
+    func aCancelledRunRunsAgainForTheChangeThatStartedIt(registered: Bool, registersBeforeCancel: Bool) {
+        scene { _, _ in
+            let input = Attribute(value: 1)
+            let other = Attribute(value: 1)
+            let dependency = Attribute(Doubled(source: input))
+            #expect(dependency.value == 2)
+            let rule = Attribute(Registering(dependency: dependency, other: other, registers: { run in
+                if run == 2 { __OAGGraphCancelUpdate() }
+                return run != 2 || registersBeforeCancel
+            }, runs: Runs()))
+            #expect(rule.value == 1)
+            if registered { input.value = 2 } else { other.value = 2 }
+            #expect(rule.value == 2)
+            #expect(rule.valueState.contains(.dirty))
+            #expect(rule.value == 3)
+            #expect(!rule.valueState.contains(.dirty))
+            input.value = 3
+            #expect(rule.value == 4)
+        }
+    }
+
+    // GUESS: macOS was not measured with an input that is registered and then read.
+    @Test
+    func aReadInputStaysAfterItsRegistration() {
+        scene { _, _ in
+            let input = Attribute(value: 1)
+            let other = Attribute(value: 1)
+            let dependency = Attribute(Doubled(source: input))
+            let rule = Attribute(Registering(dependency: dependency, other: other, registers: { run in
+                if run <= 2 { _ = dependency.value }
+                return run == 1
+            }, runs: Runs()))
+            #expect(rule.value == 1)
+            other.value = 2
+            #expect(rule.value == 2)
+            other.value = 3
+            #expect(rule.value == 3)
+            input.value = 2
+            #expect(rule.valueState.contains(.dirty))
+        }
+    }
+
+    // GUESS: macOS was not measured with a registration from OAGGraphWithUpdate.
+    @Test
+    func aRegistrationForAnIdleRuleLeavesTheChangeToItsNextRun() {
+        scene { _, _ in
+            let input = Attribute(value: 1)
+            let runs = Runs()
+            let rule = Attribute(Registering(dependency: input, other: Attribute(value: 1), runs: runs))
+            #expect(rule.value == 1)
+            input.value = 2
+            AnyRuleContext(attribute: rule.identifier).update { __OAGGraphRegisterDependency(input.identifier) }
+            #expect(rule.value == 2)
+            #expect(runs.seen.last == [true])
+        }
+    }
+
+    // GUESS: macOS was not measured here.
+    @Test
+    func nothingIsRegisteredWhereReadsAreHidden() {
+        scene { _, _ in
+            let input = Attribute(value: 1)
+            let rule = Attribute(Deferred {
+                let update = Graph.clearUpdate()
+                __OAGGraphRegisterDependency(input.identifier)
+                Graph.setUpdate(update)
+                return 0
+            })
+            #expect(rule.value == 0)
+            input.value = 2
+            #expect(!rule.valueState.contains(.dirty))
+        }
+    }
+
+    @Test
+    func registeringOutsideAnUpdateAborts() async {
+        await #expect(processExitsWith: .failure) {
+            scene { _, _ in __OAGGraphRegisterDependency(Attribute(value: 1).identifier) }
+        }
+    }
+
+    @Test
+    func aRuleRegisteringItselfAborts() async {
+        await #expect(processExitsWith: .failure) {
+            scene { _, _ in
+                _ = Attribute(Deferred {
+                    __OAGGraphRegisterDependency(AnyAttribute.current!)
+                    return 0
+                }).value
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func withoutUpdateHidesTheCurrentAttributeAndTheReads(throughSwift: Bool) {
+        scene { _, _ in
+            let hidden = Attribute(value: 1)
+            let read = Attribute(value: 1)
+            let hide: (() -> Void) -> Void = { body in
+                if throughSwift { Graph.withoutUpdate(body) } else { withoutUpdate(body) }
+            }
+            let rule = Attribute(Deferred {
+                var sum = 0
+                hide {
+                    #expect(AnyAttribute.current == nil)
+                    sum += hidden.value
+                }
+                #expect(AnyAttribute.current != nil)
+                return sum + read.value
+            })
+            #expect(rule.value == 2)
+            hidden.value = 2
+            #expect(!rule.valueState.contains(.dirty))
+            read.value = 2
+            #expect(rule.value == 4)
+        }
+    }
+
+    // GUESS: as in the rest of a rule, the host is not told.
+    @Test
+    func anInvalidationInWithoutUpdateTellsTheHostOnlyOutsideARule() {
+        scene { graph, _ in
+            let other = Attribute(SeedRule(seed: 6))
+            #expect(other.value == 6)
+            var calls = 0
+            graph.onInvalidation { _ in calls += 1 }
+            let rule = Attribute(Deferred {
+                Graph.withoutUpdate { other.invalidateValue() }
+                return 1
+            })
+            #expect(rule.value == 1)
+            #expect(calls == 0)
+            #expect(other.value == 6)
+            Graph.withoutUpdate { other.invalidateValue() }
+            #expect(calls == 1)
         }
     }
 }

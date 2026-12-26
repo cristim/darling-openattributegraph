@@ -38,7 +38,10 @@ private struct HiddenOutputRule: StatefulRule {
 
     mutating func updateValue() {
         let read = source
-        Graph.withoutUpdate { value = read }
+        // Not Graph.withoutUpdate, which also hides the rule whose output this is.
+        let update = Graph.clearUpdate()
+        value = read
+        Graph.setUpdate(update)
     }
 }
 
@@ -959,7 +962,7 @@ struct ReadRecorderTests {
     }
 
     @Test
-    func anOutputSetInsideWithoutUpdateIsKept() {
+    func anOutputSetInAHiddenUpdateIsKept() {
         let graph = Graph()
         Subgraph(graph: graph).apply {
             let source = Attribute(value: 1)

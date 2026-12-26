@@ -212,11 +212,15 @@ private func OAGGraphSetUpdateCallback(
     _ callback: @escaping () -> Void
 )
 
+@_silgen_name("OAGGraphWithoutUpdate")
+private func OAGGraphWithoutUpdate(_ body: () -> Void)
+
 extension Graph {
+    /// Runs `body` with no current attribute: what it reads is no input, and it cannot set the output of a rule.
     public static func withoutUpdate<V>(_ body: () -> V) -> V {
-        let update = clearUpdate()
-        defer { setUpdate(update) }
-        return body()
+        var result: V?
+        OAGGraphWithoutUpdate { result = body() }
+        return result!
     }
 
     public func withoutSubgraphInvalidation<V>(_ body: () -> V) -> V {
