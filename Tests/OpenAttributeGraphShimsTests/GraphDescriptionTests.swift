@@ -67,6 +67,46 @@ private func standardOutput(_ body: () -> Void) -> String {
     return String(decoding: bytes, as: UTF8.self)
 }
 
+private struct DotSum: Rule {
+    let left: Attribute<Int>
+    let right: Attribute<Int>
+
+    var value: Int { left.value + right.value }
+}
+
+private struct DotStep: StatefulRule {
+    typealias Value = Int
+    let body: () -> Int
+
+    mutating func updateValue() {
+        value = body()
+    }
+}
+
+private struct DotPair {
+    var first: Int
+    var second: Int
+}
+
+/// Reads `read` and sets `written` when it is described.
+private struct DotReading: CustomStringConvertible {
+    let read: Attribute<Int>
+    let written: Attribute<Int>
+
+    var description: String {
+        written.value = read.value + 1
+        return "read \(read.value)"
+    }
+}
+
+private func node(_ attribute: AnyAttribute, _ label: String, _ style: String) -> String {
+    "  _\(attribute.rawValue)[label=\"\(attribute.rawValue): \(label)\" \(style)];\n"
+}
+
+private func edge(_ from: AnyAttribute, _ to: AnyAttribute, _ options: String = "") -> String {
+    "  _\(from.rawValue) -> _\(to.rawValue)[\(options)];\n"
+}
+
 #if canImport(Darwin)
 private protocol FrameMarker {}
 
@@ -218,6 +258,111 @@ struct GraphDescriptionTests {
                 #expect(outer.value == 1)
             }
             #expect(text.hasSuffix("  --\n  #1: \(line(outer.identifier, "StackOuter -> Int"))\n"))
+        }
+    }
+
+    @Test
+    func graphvizDescriptionOfAnEmptyGraph() {
+        #expect(Graph().graphvizDescription(includeValues: true) == "digraph {\n}\n")
+    }
+
+    @Test
+    func graphvizDescriptionListsNodesNewestFirstWithTheirInputs() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        subgraph.apply {
+            let input = Attribute(value: 1234)
+            let other = Attribute(value: 4321)
+            let sum = Attribute(DotSum(left: input, right: other))
+            #expect(sum.value == 5555)
+            let idle = Attribute(DotStep { input.value })
+            let pair = Attribute(value: DotPair(first: 11, second: 22))
+            let offset = pair[keyPath: \DotPair.second]
+            let indirect = IndirectAttribute(source: input)
+            let user = Attribute(DotStep { offset.value + indirect.wrappedValue })
+            #expect(user.value == 1256)
+            let box = indirect.identifier.rawValue
+            func expected(changed: Bool, values: [String]) -> String {
+                let red = changed ? " color=red" : ""
+                let second = MemoryLayout<Int>.stride
+                return "digraph {\n" +
+                    node(user.identifier, "DotStep" + values[0], "style=\"bold\"" + red) +
+                    edge(pair.identifier, user.identifier, " label=\"@\(second)\"") +
+                    "  _\(box) -> _\(user.identifier.rawValue)[\(red) label=\"@0\"];\n" +
+                    node(pair.identifier, "External value" + values[1], "style=\"bold\"") +
+                    node(idle.identifier, "DotStep", "style=\"dashed\" color=red") +
+                    node(sum.identifier, "DotSum" + values[2], "style=\"bold\"" + red) +
+                    edge(input.identifier, sum.identifier, red) +
+                    edge(other.identifier, sum.identifier) +
+                    node(other.identifier, "External value" + values[3], "style=\"bold\"") +
+                    node(input.identifier, "External value" + values[4], "style=\"bold\"") +
+                    "  _\(box)[label=\"\(box)\" shape=box];\n" +
+                    "  _\(input.identifier.rawValue) -> _\(box)[label=\"@0\"];\n" +
+                    "}\n"
+            }
+            let none = Array(repeating: "", count: 5)
+            #expect(graph.graphvizDescription(includeValues: false) == expected(changed: false, values: none))
+            let values = [" → 1256", " → DotPair(first: 11, second: 22)", " → 5555", " → 4321", " → 1234"]
+            #expect(graph.graphvizDescription(includeValues: true) == expected(changed: false, values: values))
+            input.value = 99
+            #expect(graph.graphvizDescription(includeValues: false) == expected(changed: true, values: none))
+            let printed = standardOutput { graph.print(includeValues: false) }
+            #expect(printed.contains(expected(changed: true, values: none) + "\n"))
+            withExtendedLifetime((idle, indirect)) {}
+        }
+    }
+
+    @Test
+    func graphvizDescriptionLeavesOutInvalidatedAttributes() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        subgraph.apply {
+            let input = Attribute(value: 1)
+            let child = Subgraph(graph: graph)
+            let gone = child.apply { Attribute(value: 2) }
+            child.invalidate()
+            #expect(graph.graphvizDescription(includeValues: false) ==
+                "digraph {\n" + node(input.identifier, "External value", "style=\"bold\"") + "}\n")
+            withExtendedLifetime(gone) {}
+        }
+    }
+
+    @Test
+    func graphvizDescriptionCutsValuesAtACharacterAndEscapesQuotes() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        subgraph.apply {
+            let long = String(repeating: "x", count: 1023)
+            _ = Attribute(value: long + "é").identifier
+            _ = Attribute(value: "a \"b\"").identifier
+            let text = graph.graphvizDescription(includeValues: true)
+            #expect(text.contains(" → \(long)…\" style"))
+            #expect(text.contains(" → a \\\"b\\\"\" style"))
+        }
+    }
+
+    @Test
+    func graphvizDescriptionInARuleMarksItAndItsValueDescriptionsAddNoInput() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        subgraph.apply {
+            let read = Attribute(value: 1)
+            let written = Attribute(value: 0)
+            let reading = Attribute(value: DotReading(read: read, written: written))
+            var text = ""
+            var runs = 0
+            let rule = Attribute(DotStep {
+                runs += 1
+                text = graph.graphvizDescription(includeValues: true)
+                return runs
+            })
+            #expect(rule.value == 1)
+            #expect(text.contains(node(rule.identifier, "DotStep", "fillcolor=cyan style=\"dashed,filled\" color=red")))
+            #expect(text.contains(" → read 1\""))
+            #expect(written.value == 2)
+            read.value = 5
+            #expect(rule.value == 1)
+            withExtendedLifetime(reading) {}
         }
     }
 

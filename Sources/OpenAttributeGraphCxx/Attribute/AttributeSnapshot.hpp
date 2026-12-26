@@ -36,6 +36,50 @@ struct FrameSnapshot {
 
 // `rule` is one of Graph::running_rules().
 FrameSnapshot snapshot_frame(OAGAttribute rule);
+
+struct EdgeSnapshot {
+    // The attribute read, or the indirect one it was read through, and the offset in that.
+    OAGAttribute source;
+    uint64_t offset;
+    // Read through an offset or indirect attribute.
+    bool through;
+    bool changed;
+};
+
+struct NodeSnapshot {
+    OAGAttribute id;
+    uint32_t typeFlags;
+    const swift::metadata * _Nonnull bodyType;
+    const swift::metadata * _Nonnull valueType;
+    // Copies that the graph snapshot owns. None of a running rule's body, which it may be mutating.
+    void * _Nullable body;
+    void * _Nullable value;
+    bool hasValue;
+    bool stale;
+    bool updating;
+    std::vector<EdgeSnapshot> inputs;
+};
+
+struct IndirectSnapshot {
+    OAGAttribute id;
+    EdgeSnapshot source;
+};
+
+struct GraphSnapshot {
+    // Newest first.
+    std::vector<NodeSnapshot> nodes;
+    std::vector<IndirectSnapshot> indirects;
+
+    GraphSnapshot() = default;
+    GraphSnapshot(GraphSnapshot &&) = default;
+    GraphSnapshot(const GraphSnapshot &) = delete;
+    // Destroys the copies, which can run any deinitializer.
+    ~GraphSnapshot();
+};
+
+class Graph;
+// Invalidated attributes are left out. Values are copied only with `values`.
+GraphSnapshot snapshot_graph(const Graph &graph, bool values);
 } /* OAG */
 
 #endif /* AttributeSnapshot_hpp */

@@ -2433,11 +2433,85 @@ bool update_inputs_locked(StoredAttribute *rule) {
 }
 
 namespace {
+// Called with attributeLock held. True if the input changed since the rule saw it; in a run, since its earlier runs.
+bool has_changed_locked(const StoredAttribute *rule, const ObservedGeneration *observer, const StoredAttribute *input) {
+    const uint64_t seen = rule->updating && observer->known.update == rule->update
+        ? observer->known.previousGeneration : observer->known.generation;
+    return seen != input->generation;
+}
+
 // Called with attributeLock held. As on macOS, an input stays listed until the end of the first run that does not read
 // it. While the inputs of a rule are brought up to date, its latest run is still the one before.
 bool is_listed_locked(const StoredAttribute *rule, const ObservedGeneration *observer) {
     return observer->explicitInput || observer->known.update >= (rule->updating ? rule->previousUpdate : rule->update);
 }
+
+// Called with attributeLock held. Where a graph description starts the edge for a read of `id`: at the first indirect
+// attribute on the way to the source, else at the source. With it the offset of the read there.
+std::pair<OAGAttribute, uint64_t> find_shown_locked(OAGAttribute id) {
+    uint64_t offset = 0;
+    for (;;) {
+        const auto *entry = findAttribute(id);
+        const auto [parent, own] = parent_of_locked(id);
+        if (parent == OAGAttributeNil || (entry != nullptr && entry->defaultSource != OAGAttributeNil)) {
+            return {id, offset};
+        }
+        offset += own;
+        id = parent;
+    }
+}
+}
+
+OAG::GraphSnapshot::~GraphSnapshot() {
+    for (auto &node : nodes) {
+        TakenValue{node.bodyType, node.body}.destroy();
+        TakenValue{node.valueType, node.value}.destroy();
+    }
+}
+
+OAG::GraphSnapshot OAG::snapshot_graph(const Graph &graph, bool values) {
+    GraphSnapshot snapshot;
+    pthread_mutex_lock(&attributeLock);
+    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+        if (entry->subgraphInvalid) continue;
+        if (entry->parent != OAGAttributeNil) {
+            // Offset attributes show only as offsets of edges.
+            if (entry->defaultSource == OAGAttributeNil || entry->ownerSubgraph == nullptr) continue;
+            OAG::Graph *owner = nullptr;
+            OAGSubgraphFindGraph(entry->ownerSubgraph, &owner);
+            if (owner != &graph) continue;
+            const auto [source, offset] = find_shown_locked(entry->parent);
+            snapshot.indirects.push_back({entry->id, {source, offset, true, false}});
+            continue;
+        }
+        if (entry->data != &graph) continue;
+        NodeSnapshot node{entry->id, entry->ruleIndex != 0 ? OAGSwiftRuleFlags(entry->ruleIndex) : 0,
+                          entry->bodyType != nullptr ? entry->bodyType : entry->type, entry->type,
+                          nullptr, nullptr, entry->hasValue,
+                          is_stale_locked(entry) || entry->updating || entry->refreshing, entry->updating, {}};
+        if (entry->body != nullptr && !entry->updating && !entry->selfDestroyed) {
+            node.body = copy_value(entry->bodyType, entry->body).buffer;
+        }
+        if (values && entry->hasValue) node.value = copy_value(entry->type, entry->storage).buffer;
+        auto records = inputs_locked(entry, nullptr, 0);
+        std::sort(records.begin(), records.end(), [](const auto &lhs, const auto &rhs) {
+            return lhs.second->readAs < rhs.second->readAs;
+        });
+        for (const auto &[input, observer] : records) {
+            if (!is_listed_locked(entry, observer)) continue;
+            const bool changed = has_changed_locked(entry, observer, input);
+            // A record that is not on the holder of what was read is that of an indirect attribute's dependency.
+            if (input != record_holder_locked(observer->readAs)) {
+                node.inputs.push_back({input->id, 0, false, changed});
+                continue;
+            }
+            const auto [source, offset] = find_shown_locked(observer->readAs);
+            node.inputs.push_back({source, offset, observer->readAs != input->id, changed});
+        }
+        snapshot.nodes.push_back(std::move(node));
+    }
+    pthread_mutex_unlock(&attributeLock);
+    return snapshot;
 }
 
 OAG::FrameSnapshot OAG::snapshot_frame(OAGAttribute rule) {
@@ -2449,11 +2523,9 @@ OAG::FrameSnapshot OAG::snapshot_frame(OAGAttribute rule) {
         // The dependency of an indirect attribute has a record under the same id.
         if (input != record_holder_locked(observer->readAs)) continue;
         if (!is_listed_locked(entry, observer)) continue;
-        const uint64_t seen = entry->updating && observer->known.update == entry->update
-            ? observer->known.previousGeneration : observer->known.generation;
         const auto [node, offset] = find_source_locked(observer->readAs);
-        frame.inputs.push_back(
-            {observer->readAs, node, offset, input->bodyType, input->type, seen != input->generation});
+        frame.inputs.push_back({observer->readAs, node, offset, input->bodyType, input->type,
+                                has_changed_locked(entry, observer, input)});
     }
     pthread_mutex_unlock(&attributeLock);
     std::sort(frame.inputs.begin(), frame.inputs.end(),
