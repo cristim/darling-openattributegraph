@@ -1,12 +1,13 @@
 //
-//  EntryProbe.swift
+//  ModifyProbe.swift
 //  OpenAttributeGraphCompatibilityTests
 //
-//  Measurements for the remaining entry points, never for a pull request: prints "PROBE qNN <value>", asserts nothing.
-//  To run it, commit it as Graph/UpdateProbe.swift on a probe/* branch: probe.sh runs each g_ test in its own process.
-//  A missing last line means an abort or the alarm: that is a result.
-//  The C signatures are in no public header, so they are guesses: a crash in q07 to q13 may only mean a wrong guess.
-//  If the framework's interface lacks Attribute(_:initialValue:) (exported by Apple), delete the g_q01 to g_q03 tests.
+//  Measurements of mutations, registrations and cancelled runs, never for a pull request: prints "PROBE wNN <value>",
+//  asserts nothing. To run it, commit it as Graph/UpdateProbe.swift on a probe/* branch: probe.sh runs each g_ test in
+//  its own process. A missing last line means an abort or the alarm: that is a result.
+//  The C signatures are in no public header, so they are guesses that earlier probes ran with.
+//  ComparisonPriority has no scene: low, default and high export property descriptors only, so their values are
+//  compiled into clients and the runtime cannot tell them.
 
 import Foundation
 import Testing
@@ -33,29 +34,23 @@ private func handle(_ object: AnyObject) -> Handle { Unmanaged.passUnretained(ob
 @_silgen_name("AGGraphWithoutUpdate")
 private func agWithoutUpdate(_ body: () -> Void)
 
-@_silgen_name("AGGraphWithMainThreadHandler")
-private func agWithMainThreadHandler(_ graph: Handle, _ body: () -> Void, _ handler: (() -> Void) -> Void)
+// The graph that the cancel calls are given.
+private var target: Handle!
 
-private struct Closure {
-    var thunk: UInt
-    var context: UInt
+private func cancel() {
+    typealias F = @convention(c) (Handle) -> Void
+    symbol("AGGraphCancelUpdate", F.self)(target)
 }
 
-@_silgen_name("AGRetainClosure")
-private func agRetainClosure(_ body: @escaping () -> Void) -> Closure
-
-@_silgen_name("AGReleaseClosure")
-private func agReleaseClosure(_ closure: Closure)
-
-@_silgen_name("AGGraphInternAttributeType")
-private func agIntern(_ context: Handle, _ body: Any.Type, _ make: () -> UnsafeRawPointer) -> UInt32
+private func wasCancelled() -> Bool {
+    typealias F = @convention(c) (Handle) -> Bool
+    return symbol("AGGraphUpdateWasCancelled", F.self)(target)
+}
 
 private func registerDependency(_ attribute: AnyAttribute) {
     typealias F = @convention(c) (UInt32) -> Void
     symbol("AGGraphRegisterDependency", F.self)(attribute.rawValue)
 }
-
-private func stateBits(_ attribute: AnyAttribute) -> UInt32 { UInt32(attribute.valueState.rawValue) }
 
 private func anyChanged() -> Bool {
     typealias F = @convention(c) (UnsafePointer<UInt32>, Int) -> Bool
@@ -63,36 +58,29 @@ private func anyChanged() -> Bool {
     return symbol("AGGraphAnyInputsChanged", F.self)(&none, 0)
 }
 
-private func currentSubgraph() -> Handle? {
-    typealias F = @convention(c) () -> Handle?
-    return symbol("AGSubgraphGetCurrent", F.self)()
-}
-
-private func setCurrentSubgraph(_ subgraph: Handle?) {
-    typealias F = @convention(c) (Handle?) -> Void
-    symbol("AGSubgraphSetCurrent", F.self)(subgraph)
-}
-
-private func subgraphOf(_ attribute: AnyAttribute) -> Handle? {
-    typealias F = @convention(c) (UInt32) -> Handle?
-    return symbol("AGGraphGetAttributeSubgraph2", F.self)(attribute.rawValue)
+private func current() -> String {
+    AnyAttribute.current.map { "\($0.rawValue)" } ?? "nil"
 }
 
 // MARK: - Rules
 
 private var runs: [String: Int] = [:]
 
-/// A stateful rule whose body is a closure; `n` counts its runs from 1.
+/// A stateful rule whose body is a closure; `n` counts its runs from 1, `mark` is what a mutation changes.
 private struct Step: StatefulRule {
     typealias Value = Int
 
+    let question: String
     let label: String
     let body: (Step, Int) -> Void
+    var mark = 1
 
     mutating func updateValue() {
         let n = (runs[label] ?? 0) + 1
         runs[label] = n
+        probe(question, "\(label)#\(n) run mark=\(mark) had=\(old) modified=\(AnyAttribute.currentWasModified)")
         body(self, n)
+        probe(question, "\(label)#\(n) end value=\(old)")
     }
 
     var old: String { hasValue ? "\(value)" : "none" }
@@ -100,34 +88,19 @@ private struct Step: StatefulRule {
     func store(_ new: Int) { value = new }
 }
 
-private func rule(_ label: String, _ body: @escaping (Step, Int) -> Void) -> Attribute<Int> {
-    Attribute(Step(label: label, body: body))
-}
-
-// Attribute.init(_:initialValue:), exported but not in the interface the tests compile against.
-@_silgen_name("$s14AttributeGraph0A0V_12initialValueACyxGqd___xtc0D0Qyd__RszAA4RuleRd__lufC")
-private func seededRule<V, R: Rule>(_ rule: __owned R, _ initialValue: __owned V) -> Attribute<V> where R.Value == V
-
-@_silgen_name("$s14AttributeGraph0A0V_12initialValueACyxGqd___xtc0D0Qyd__RszAA12StatefulRuleRd__lufC")
-private func seededStatefulRule<V, R: StatefulRule>(_ rule: __owned R, _ initialValue: __owned V) -> Attribute<V> where R.Value == V
-
-private struct Seeded: Rule {
-    let source: Attribute<Int>
-
-    var value: Int {
-        probe("q01.run", "Rule input=\(source.value)")
-        return source.value
-    }
+private func rule(_ question: String, _ label: String, _ body: @escaping (Step, Int) -> Void) -> Attribute<Int> {
+    Attribute(Step(question: question, label: label, body: body))
 }
 
 private func state(_ question: String, _ label: String, _ attribute: Attribute<Int>) {
-    probe(question, "\(label) state=\(stateBits(attribute.identifier)) hasValue=\(attribute.hasValue) runs=\(runs[label] ?? 0)")
+    probe(question, "\(label) state=\(attribute.valueState.rawValue) hasValue=\(attribute.hasValue) runs=\(runs[label] ?? 0)")
 }
 
 private func read(_ question: String, _ label: String, _ attribute: Attribute<Int>) {
     probe(question, "reading \(label)")
     let (value, changed) = attribute.changedValue()
     probe(question, "\(label) value=\(value) changed=\(changed) runs=\(runs[label] ?? 0)")
+    state(question, label, attribute)
 }
 
 /// A graph and an applied subgraph, under an alarm.
@@ -135,94 +108,238 @@ private func scene(_ body: (Graph, Subgraph) -> Void) {
     alarm(20)
     let graph = Graph()
     let subgraph = Subgraph(graph: graph)
+    target = handle(graph)
     subgraph.apply { body(graph, subgraph) }
     withExtendedLifetime((graph, subgraph)) {}
 }
 
-private func seeded(_ question: String, stores: Int?) {
+private let bit = AnyAttribute.Flags(rawValue: 1)
+
+private func mutateSelf(_ question: String, invalidating: Bool) {
+    let me = AnyAttribute.current!
+    probe(question, "before mutate state=\(me.valueState.rawValue)")
+    me.mutateBody(as: Step.self, invalidating: invalidating) { $0.mark += 1 }
+    probe(question, "after mutate state=\(me.valueState.rawValue)")
+}
+
+// MARK: - Only an unread registered input
+
+/// `u` reads nothing and registers `d` in every run. `d` has a value before `u` first runs if `dRanBefore`.
+private func onlyRegistered(_ question: String, dRanBefore: Bool) {
     scene { _, _ in
         let input = Attribute(value: 1)
-        let step = Step(label: "a") { step, n in
-            probe(question, "run#\(n) had=\(step.old) modified=\(AnyAttribute.currentWasModified) input=\(input.value)")
-            if let stores { step.store(stores + input.value) }
+        let d = rule(question, "d") { d, _ in d.store(input.value) }
+        let u = rule(question, "u") { u, n in
+            probe(question, "u#\(n) before register anyChanged=\(anyChanged()) d.runs=\(runs["d"] ?? 0)")
+            registerDependency(d.identifier)
+            probe(question, "u#\(n) after register anyChanged=\(anyChanged()) d.runs=\(runs["d"] ?? 0)")
+            u.store(n)
         }
-        let a = seededStatefulRule(step, 3)
-        state(question, "a", a)
-        let reader = rule("r") { r, n in
-            let (value, changed) = a.changedValue()
-            probe(question, "reader#\(n) \(value) changed=\(changed)")
-            r.store(value)
-        }
-        read(question, "r", reader)
-        state(question, "a", a)
+        if dRanBefore { read(question, "d", d) }
+        read(question, "u", u)
+        state(question, "d", d)
         input.value = 2
-        read(question, "r", reader)
-        state(question, "a", a)
+        state(question, "d", d)
+        state(question, "u", u)
+        read(question, "u", u)
+        read(question, "u", u)
+        state(question, "d", d)
+        // A run that nothing registered caused.
+        u.identifier.mutateBody(as: Step.self, invalidating: true) { $0.mark += 1 }
+        read(question, "u", u)
     }
 }
 
-private struct Marked: StatefulRule {
-    typealias Value = Int
+// MARK: - Mutation of a running rule
 
-    let question: String
-    var mark: Int
-    let source: Attribute<Int>
-
-    mutating func updateValue() {
-        let me = AnyAttribute.current!
-        probe(question, "run mark=\(mark) state=\(stateBits(me)) modified=\(AnyAttribute.currentWasModified) input=\(source.value)")
-        value = mark
-    }
-}
-
-private func mutate(_ question: String, invalidating: Bool, evaluated: Bool = true) {
+/// `a` mutates its own body in its second run, or in its first run if `first`.
+private func selfMutation(_ question: String, invalidating: Bool, first: Bool = false) {
     scene { _, _ in
         let input = Attribute(value: 1)
-        let a = Attribute(Marked(question: question, mark: 1, source: input))
-        if evaluated { read(question, "a", a) }
-        state(question, "a", a)
-        a.mutateBody(as: Marked.self, invalidating: invalidating) { $0.mark += 1 }
-        state(question, "a", a)
+        let a = rule(question, "a") { a, n in
+            let v = input.value
+            if n == (first ? 1 : 2) { mutateSelf(question, invalidating: invalidating) }
+            a.store(v)
+        }
         read(question, "a", a)
-        state(question, "a", a)
         input.value = 2
         read(question, "a", a)
-        state(question, "a", a)
+        read(question, "a", a)
+        read(question, "a", a)
+        input.value = 3
+        read(question, "a", a)
     }
 }
 
-/// `user` registers `dependency` in the runs that `registers` names.
-private func depend(_ question: String, registers: @escaping (Int) -> Bool) {
+/// As above, but `a` mutates in every run up to its fifth, under Subgraph.update.
+private func selfMutationInUpdate(_ question: String, invalidating: Bool) {
+    scene { _, subgraph in
+        let input = Attribute(value: 1)
+        let a = rule(question, "a") { a, n in
+            let v = input.value
+            if n >= 2, n <= 5 { mutateSelf(question, invalidating: invalidating) }
+            a.store(v)
+        }
+        a.flags = bit
+        _ = a.value
+        input.value = 2
+        for pass in 1 ... 2 {
+            probe(question, "update \(pass)")
+            subgraph.update(flags: bit)
+            state(question, "a", a)
+            probe(question, "dirty=\(subgraph.isDirty(flags: bit))")
+        }
+        read(question, "a", a)
+    }
+}
+
+/// The input `b` mutates its waiting reader `a` in the second run of `b`.
+private func mutateReader(_ question: String, invalidating: Bool) {
+    scene { _, _ in
+        let input = Attribute(value: 1)
+        var a: Attribute<Int>!
+        let b = rule(question, "b") { b, n in
+            b.store(input.value)
+            if n == 2 {
+                state(question, "a", a)
+                a.identifier.mutateBody(as: Step.self, invalidating: invalidating) { $0.mark += 1 }
+                state(question, "a", a)
+            }
+        }
+        a = rule(question, "a") { a, _ in a.store(b.value) }
+        read(question, "a", a)
+        input.value = 2
+        read(question, "a", a)
+        read(question, "a", a)
+        read(question, "a", a)
+    }
+}
+
+// MARK: - Invalidating mutation before the first run
+
+private func mutateBeforeFirstRun(_ question: String, reader: Bool) {
+    scene { _, _ in
+        let input = Attribute(value: 1)
+        let a = rule(question, "a") { a, _ in a.store(input.value) }
+        let r = rule(question, "r") { r, _ in r.store(a.value) }
+        state(question, "a", a)
+        a.identifier.mutateBody(as: Step.self, invalidating: true) { $0.mark += 1 }
+        state(question, "a", a)
+        if reader { read(question, "r", r) }
+        read(question, "a", a)
+        input.value = 2
+        read(question, "a", a)
+    }
+}
+
+// MARK: - After a cancelled run
+
+private enum Cancel { case beforeRegister, afterRegister }
+
+/// `u` registers `d` in every run that is not cancelled first. Its second run, caused by `other`, cancels.
+private func registrationAfterCancel(_ question: String, _ when: Cancel, store: Bool) {
     scene { _, _ in
         let input = Attribute(value: 1)
         let other = Attribute(value: 1)
-        let dependency = rule("d") { d, _ in d.store(input.value) }
-        let user = rule("u") { u, n in
+        let d = rule(question, "d") { d, _ in d.store(input.value) }
+        let u = rule(question, "u") { u, n in
             let v = other.value
-            if registers(n) {
-                probe(question, "before register d.runs=\(runs["d"] ?? 0)")
-                registerDependency(dependency.identifier)
-                probe(question, "after register d.runs=\(runs["d"] ?? 0)")
+            if n == 2, when == .beforeRegister {
+                cancel()
+                if store { u.store(n) }
+                return
             }
+            registerDependency(d.identifier)
+            if n == 2 { cancel() }
             probe(question, "u#\(n) other=\(v) anyChanged=\(anyChanged())")
-            u.store(n)
+            if n != 2 || store { u.store(n) }
         }
-        read(question, "u", user)
-        read(question, "u", user)
-        input.value = 2
-        state(question, "u", user)
-        read(question, "u", user)
+        read(question, "d", d)
+        read(question, "u", u)
         other.value = 2
-        read(question, "u", user)
+        read(question, "u", u)
+        read(question, "u", u)
+        read(question, "u", u)
+        input.value = 2
+        state(question, "u", u)
+        read(question, "u", u)
         input.value = 3
-        state(question, "u", user)
-        read(question, "u", user)
+        state(question, "u", u)
+        read(question, "u", u)
     }
 }
 
-private final class Token {}
+/// An invalidating mutation, then a run that cancels.
+private func modifiedAfterCancel(_ question: String, store: Bool) {
+    scene { _, _ in
+        let input = Attribute(value: 1)
+        let a = rule(question, "a") { a, n in
+            let v = input.value
+            if n == 2 { cancel() }
+            if n != 2 || store { a.store(v) }
+        }
+        read(question, "a", a)
+        a.identifier.mutateBody(as: Step.self, invalidating: true) { $0.mark += 1 }
+        state(question, "a", a)
+        read(question, "a", a)
+        read(question, "a", a)
+        read(question, "a", a)
+        input.value = 2
+        read(question, "a", a)
+    }
+}
 
-private struct Body: _AttributeBody {}
+// MARK: - Without update
+
+private func cancelWithoutUpdate(_ question: String, _ hide: @escaping (() -> Void) -> Void) {
+    scene { _, _ in
+        let input = Attribute(value: 1)
+        let a = rule(question, "a") { a, n in
+            let v = input.value
+            if n == 2 {
+                hide {
+                    probe(question, "inside before wasCancelled=\(wasCancelled())")
+                    cancel()
+                    probe(question, "inside after wasCancelled=\(wasCancelled())")
+                }
+                probe(question, "outside wasCancelled=\(wasCancelled())")
+            }
+            a.store(10 * v)
+        }
+        read(question, "a", a)
+        input.value = 2
+        read(question, "a", a)
+        read(question, "a", a)
+        read(question, "a", a)
+    }
+}
+
+/// `a` reads `hidden` only inside `hide`, and prints the current attribute there.
+private func currentWithoutUpdate(_ question: String, _ hide: @escaping (() -> Void) -> Void) {
+    scene { _, _ in
+        let input = Attribute(value: 1)
+        let hidden = Attribute(value: 1)
+        let a = rule(question, "a") { a, _ in
+            let v = input.value
+            probe(question, "before current=\(current())")
+            hide {
+                probe(question, "inside current=\(current()) hidden=\(hidden.value)")
+            }
+            probe(question, "after current=\(current())")
+            a.store(v)
+        }
+        read(question, "a", a)
+        hidden.value = 2
+        state(question, "a", a)
+        read(question, "a", a)
+    }
+}
+
+private func throughC(_ body: () -> Void) { agWithoutUpdate(body) }
+
+private func throughSwift(_ body: () -> Void) { Graph.withoutUpdate { body() } }
+
+// MARK: - visitBody on a destroyed attribute
 
 private struct SeedRule: Rule {
     let seed: Int
@@ -230,144 +347,60 @@ private struct SeedRule: Rule {
 }
 
 private struct Visitor: AttributeBodyVisitor {
+    let question: String
+
     mutating func visit<B: _AttributeBody>(body: UnsafePointer<B>) {
-        probe("q14", "visited \(B.self) stride=\(MemoryLayout<B>.stride)")
-        if B.self == SeedRule.self { probe("q14", "seed=\(UnsafeRawPointer(body).load(as: Int.self))") }
+        probe(question, "visited \(B.self) stride=\(MemoryLayout<B>.stride)")
     }
 }
 
-private func visit(_ label: String, _ attribute: () -> AnyAttribute) {
-    scene { _, _ in
-        let a = attribute()
-        var visitor = Visitor()
-        probe("q14", "visiting \(label)")
+private func visitDestroyed(_ question: String, _ make: () -> AnyAttribute) {
+    scene { graph, _ in
+        let child = Subgraph(graph: graph)
+        let a = child.apply { make() }
+        child.invalidate()
+        probe(question, "destroyed, visiting")
+        var visitor = Visitor(question: question)
         a.visitBody(&visitor)
-        probe("q14", "done \(label)")
-    }
-}
-
-/// `set` runs inside the second run of a rule; the value of `target` is printed afterwards.
-private func setting(
-    _ question: String,
-    _ set: @escaping (Attribute<Int>) -> Void
-) {
-    scene { _, _ in
-        let input = Attribute(value: 1)
-        let target = Attribute(value: 10)
-        let a = rule("a") { a, n in
-            let v = input.value
-            if n == 2 {
-                probe(question, "setting")
-                set(target)
-                probe(question, "returned")
-            }
-            a.store(v)
-        }
-        read(question, "a", a)
-        probe(question, "target=\(target.value)")
-        input.value = 2
-        read(question, "a", a)
-        probe(question, "target=\(target.value)")
-        read(question, "a", a)
-    }
-}
-
-private func setRead(
-    _ question: String,
-    reader: Bool = false,
-    selfReads: Bool = false,
-    staleReader: Bool = false,
-    _ set: @escaping (Attribute<Int>) -> Void
-) {
-    scene { _, _ in
-        let input = Attribute(value: 1)
-        let other = Attribute(value: 0)
-        let target = Attribute(value: 10)
-        let r = rule("r") { r, _ in r.store(target.value + other.value) }
-        let a = rule("a") { a, n in
-            let v = input.value + (selfReads ? target.value : 0)
-            if n == 2 {
-                probe(question, "setting")
-                set(target)
-                probe(question, "returned")
-            }
-            a.store(v)
-        }
-        if reader { read(question, "r", r) }
-        read(question, "a", a)
-        input.value = 2
-        if staleReader { other.value = 1 }
-        read(question, "a", a)
-        probe(question, "target=\(target.value)")
-        if reader { read(question, "r", r) }
-        read(question, "a", a)
-    }
-}
-
-private struct Writer: StatefulRule {
-    typealias Value = Int
-
-    @Attribute var target: Int
-    let source: Attribute<Int>
-
-    mutating func updateValue() {
-        let v = source.value
-        probe("q23", "setting through the property wrapper")
-        target = 20
-        probe("q23", "returned")
-        value = v
+        probe(question, "done")
     }
 }
 
 @MainActor
 @Suite(.enabled(if: compatibilityTestEnabled), .serialized)
 struct UpdateProbe {
-    // q01-q03: init(_:initialValue:).
-    @Test func g_q01_seedStores() { seeded("q01", stores: 100) }
-    @Test func g_q01_rule() {
-        scene { _, _ in
-            let a = seededRule(Seeded(source: Attribute(value: 1)), 3)
-            state("q01", "a", a)
-            read("q01", "a", a)
-        }
-    }
-    @Test func g_q02_seedNeverStored() { seeded("q02", stores: nil) }
-    @Test func g_q03_seedStoredAgain() { seeded("q03", stores: 2) }
+    // w01-w02: anyInputsChanged when the only input is registered and never read.
+    @Test func g_w01_onlyRegisteredRan() { onlyRegistered("w01", dRanBefore: true) }
+    @Test func g_w02_onlyRegisteredNeverRan() { onlyRegistered("w02", dRanBefore: false) }
 
+    // w03-w09: mutation of a running rule.
+    @Test func g_w03_selfInvalidating() { selfMutation("w03", invalidating: true) }
+    @Test func g_w04_selfQuiet() { selfMutation("w04", invalidating: false) }
+    @Test func g_w05_selfFirstRun() { selfMutation("w05", invalidating: true, first: true) }
+    @Test func g_w06_selfInvalidatingUpdate() { selfMutationInUpdate("w06", invalidating: true) }
+    @Test func g_w07_selfQuietUpdate() { selfMutationInUpdate("w07", invalidating: false) }
+    @Test func g_w08_readerInvalidating() { mutateReader("w08", invalidating: true) }
+    @Test func g_w09_readerQuiet() { mutateReader("w09", invalidating: false) }
 
-    // v: sets of `target` in the second run of `a`, with `target` read by others.
-    @Test func g_v1_cleanReader() { setRead("v1", reader: true) { $0.value = 20 } }
-    @Test func g_v2_runningReader() { setRead("v2", selfReads: true) { $0.value = 20 } }
-    @Test func g_v3_staleReader() { setRead("v3", reader: true, staleReader: true) { $0.value = 20 } }
-    @Test func g_v4_equalValue() { setRead("v4", reader: true) { $0.value = 10 } }
-    @Test func g_v5_invalidate() { setRead("v5", reader: true) { $0.invalidateValue() } }
-    @Test func g_v6_otherThread() {
-        setRead("v6", reader: true) { target in
-            let done = DispatchSemaphore(value: 0)
-            Thread { target.value = 20; done.signal() }.start()
-            _ = done.wait(timeout: .now() + 5)
-        }
-    }
-    @Test func g_v7_withoutUpdate() { setRead("v7", reader: true) { target in Graph.withoutUpdate { target.value = 20 } } }
+    // w10-w11: invalidating mutation before the first run.
+    @Test func g_w10_mutateNeverRun() { mutateBeforeFirstRun("w10", reader: false) }
+    @Test func g_w11_mutateNeverRunReader() { mutateBeforeFirstRun("w11", reader: true) }
 
-    // v8: the setter runs as an input of a waiting rule, the target has no reader.
-    @Test func g_v8_asInput() {
-        scene { _, _ in
-            let input = Attribute(value: 1)
-            let target = Attribute(value: 10)
-            let b = rule("b") { b, n in
-                b.store(input.value)
-                if n == 2 {
-                    probe("v8", "setting")
-                    target.value = 20
-                    probe("v8", "returned")
-                }
-            }
-            let outer = rule("outer") { o, _ in o.store(b.value) }
-            read("v8", "outer", outer)
-            input.value = 2
-            read("v8", "outer", outer)
-            probe("v8", "target=\(target.value)")
-        }
-    }
+    // w12-w17: registration and selfModified after a cancelled run.
+    @Test func g_w12_cancelBeforeRegister() { registrationAfterCancel("w12", .beforeRegister, store: true) }
+    @Test func g_w13_cancelBeforeRegisterNoStore() { registrationAfterCancel("w13", .beforeRegister, store: false) }
+    @Test func g_w14_cancelAfterRegister() { registrationAfterCancel("w14", .afterRegister, store: true) }
+    @Test func g_w15_cancelAfterRegisterNoStore() { registrationAfterCancel("w15", .afterRegister, store: false) }
+    @Test func g_w16_modifiedCancelled() { modifiedAfterCancel("w16", store: true) }
+    @Test func g_w17_modifiedCancelledNoStore() { modifiedAfterCancel("w17", store: false) }
+
+    // w18-w21: cancel and the current attribute inside withoutUpdate, C then Swift.
+    @Test func g_w18_cancelWithoutUpdateC() { cancelWithoutUpdate("w18", throughC) }
+    @Test func g_w19_cancelWithoutUpdateSwift() { cancelWithoutUpdate("w19", throughSwift) }
+    @Test func g_w20_currentWithoutUpdateC() { currentWithoutUpdate("w20", throughC) }
+    @Test func g_w21_currentWithoutUpdateSwift() { currentWithoutUpdate("w21", throughSwift) }
+
+    // w22-w23: visitBody on a destroyed attribute.
+    @Test func g_w22_visitDestroyedRule() { visitDestroyed("w22") { Attribute(SeedRule(seed: 6)).identifier } }
+    @Test func g_w23_visitDestroyedExternal() { visitDestroyed("w23") { Attribute(value: 6).identifier } }
 }
