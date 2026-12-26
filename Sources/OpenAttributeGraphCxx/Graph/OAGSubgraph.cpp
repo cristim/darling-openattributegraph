@@ -9,6 +9,7 @@
 #include <OpenAttributeGraph/OAGGraphContext.h>
 #include <OpenAttributeGraphCxx/Misc/assert.hpp>
 #include <OpenAttributeGraphCxx/Misc/env.hpp>
+#include "../Attribute/AttributeUse.hpp"
 #include <pthread.h>
 #include <dispatch/dispatch.h>
 #include <algorithm>
@@ -115,6 +116,8 @@ std::vector<OAGSubgraphRef> subtree_locked(OAGSubgraphRef root) {
 // linksLock held, which is kept until all are marked. Safe for a subgraph that is gone.
 template <typename Roots>
 void invalidate_subtrees(Roots roots_locked) {
+    // Attributes are destroyed once the whole subtree is marked.
+    const OAG::AttributeUse use;
     std::vector<OAGSubgraphRef> doomed;
     std::vector<OAGObserverID> due;
     pthread_mutex_lock(&linksLock);
@@ -392,6 +395,7 @@ void OAGSubgraphApply(OAGSubgraphRef cf_subgraph,
     const auto tree = subtree_locked(cf_subgraph);
     pthread_mutex_unlock(&linksLock);
     OAG::ClosureFunction<void, OAGAttribute> body(function, context);
+    const OAG::AttributeUse use;
     for (OAGAttribute attribute : OAGAttributesOfSubgraphs(tree, flags, false)) {
         body(attribute);
     }
@@ -404,6 +408,7 @@ void OAGSubgraphUpdate(OAGSubgraphRef cf_subgraph, OAGAttributeFlags flags) {
     // Evaluates the rules that carry any of the flags, in the subgraph and below it, and that were not evaluated
     // since they were created or since an input changed. Nothing reads them (SwiftUI's transactional attributes run
     // their effects when they are evaluated), and evaluating them may create more of them, so repeat until none is left.
+    const OAG::AttributeUse use;
     for (int pass = 0; pass < 64; ++pass) {
         pthread_mutex_lock(&linksLock);
         const auto tree = subtree_locked(cf_subgraph);

@@ -5,6 +5,7 @@
 #include <OpenAttributeGraph/OAGAttribute.h>
 #include <OpenAttributeGraph/OAGComparison.h>
 #include <OpenAttributeGraph/OAGSubgraph.h>
+#include "AttributeUse.hpp"
 #include <OpenAttributeGraphCxx/Attribute/AttributeID.hpp>
 #include <OpenAttributeGraphCxx/Graph/Graph.hpp>
 #include <OpenAttributeGraphCxx/Misc/assert.hpp>
@@ -152,6 +153,8 @@ struct StoredAttribute {
 
 pthread_mutex_t attributeLock = PTHREAD_MUTEX_INITIALIZER;
 StoredAttribute *attributes = nullptr;
+// Running rule evaluations and callbacks, on all threads.
+uint32_t attributeUses = 0;
 uint64_t updateCount = 0;
 // Attributes are never removed and their ids are consecutive multiples of kAttributeIDStride, so a lookup, which
 // every read and write does, is an index into this table. Slot 0 belongs to no attribute.
@@ -525,6 +528,18 @@ OAGAttribute create_offset_attribute(OAGAttribute attribute, uint64_t offset, st
 }
 }
 
+void OAGAttributesBeginUse() {
+    pthread_mutex_lock(&attributeLock);
+    ++attributeUses;
+    pthread_mutex_unlock(&attributeLock);
+}
+
+void OAGAttributesEndUse(OAGAttribute keep) {
+    pthread_mutex_lock(&attributeLock);
+    --attributeUses;
+    pthread_mutex_unlock(&attributeLock);
+}
+
 OAGAttribute OAGGraphCreateOffsetAttribute(OAGAttribute attribute, long offset) {
     return create_offset_attribute(attribute, offset, std::nullopt);
 }
@@ -657,6 +672,7 @@ void OAGGraphMutateAttribute(OAGAttribute attribute,
                             bool invalidating,
                             const void (*function)(const void * _Nullable context OAG_SWIFT_CONTEXT, void *body) OAG_SWIFT_CC(swift),
                             const void * _Nullable context) {
+    const OAG::AttributeUse use;
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute);
     if (entry == nullptr || entry->body == nullptr ||
@@ -700,6 +716,8 @@ OAGAttribute OAGGraphGetIndirectAttribute(OAGAttribute attribute) {
 }
 
 void OAGGraphSetIndirectAttribute(OAGAttribute attribute1, OAGAttribute attribute2) {
+    // The invalidation callback looks the attribute up.
+    const OAG::AttributeUse use;
     bool changed = false;
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute1);
@@ -810,8 +828,12 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         const OAGAttribute dependency = entry->dependency;
         auto *dependencyEntry = findAttribute(dependency);
         const OAGTypeID dependencyType = dependencyEntry != nullptr ? reinterpret_cast<OAGTypeID>(dependencyEntry->type) : nullptr;
+        // Keeps what the dependency's rule invalidates, which may be what is being read.
+        ++attributeUses;
         pthread_mutex_unlock(&attributeLock);
         get_value(dependency, readAs, recorder, options, dependencyType);
+        // Before the lookup and the read below: ending it can run code that takes a value away.
+        OAGAttributesEndUse(attribute);
         pthread_mutex_lock(&attributeLock);
         entry = findAttribute(attribute);
     }
@@ -831,6 +853,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         entry->previousUpdate = entry->update;
         entry->update = ++updateCount;
         entry->needsEvaluation = false;
+        ++attributeUses;
     }
     pthread_mutex_unlock(&attributeLock);
     if (needsUpdate) {
@@ -850,6 +873,8 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         drop_given_up_inputs(entry);
         pthread_mutex_unlock(&attributeLock);
     }
+    // Before the lookup below, so that it sees what the destruction left.
+    if (needsUpdate) OAGAttributesEndUse(attribute);
     pthread_mutex_lock(&attributeLock);
     entry = findAttribute(attribute);
     // Attribute.unsafeBitCast intentionally reads a single-field wrapper using the
@@ -895,6 +920,8 @@ const OAGValue OAGGraphGetValue(OAGAttribute attribute, OAGValueOptions options,
 }
 
 bool OAGGraphSetValue(OAGAttribute attribute, const void *value, OAGTypeID type) {
+    // Assigning runs deinitializers, which must not destroy what is being written.
+    const OAG::AttributeUse use;
     value = address_of_value(value, reinterpret_cast<const OAG::swift::metadata *>(type));
     if (value == nullptr) return false;
     pthread_mutex_lock(&attributeLock);
@@ -1039,6 +1066,8 @@ void OAGGraphPrefetchValue(OAGAttribute attribute) {
 }
 
 void OAGGraphInvalidateValue(OAGAttribute attribute) {
+    // The invalidation callback looks the attribute up, so it has to outlive the old value's deinitializer.
+    const OAG::AttributeUse use;
     pthread_mutex_lock(&attributeLock);
     // An offset or indirect attribute has no value of its own.
     auto *entry = resolve_locked(attribute);
@@ -1152,7 +1181,7 @@ bool OAGGraphAnyInputsChanged(const OAGAttribute *excluded_inputs, size_t count)
     }
     bool changed = false;
     pthread_mutex_lock(&attributeLock);
-    // Entries are never freed.
+    // The rule is running, so the use of its evaluation keeps `owner`.
     for (const auto &[entry, observer] : inputs_locked(owner, excluded_inputs, count)) {
         if (observer->known.observe(entry->generation, owner->update)) {
             observer->heard = owner->update;
