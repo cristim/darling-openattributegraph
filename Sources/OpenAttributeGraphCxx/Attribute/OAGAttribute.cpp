@@ -40,7 +40,7 @@ OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph, OAG::Graph **data);
 
 namespace {
 thread_local OAGAttribute updatingAttribute = OAGAttributeNil;
-// The rule being updated was evaluated before and is evaluated again because an input of it changed.
+// The rule being updated was evaluated before and is evaluated again, or its body was mutated before this run.
 thread_local bool updatingAttributeWasStale = false;
 // The current subgraph when that evaluation started, only ever compared; null inside Subgraph.apply.
 thread_local const void *updatingSubgraph = nullptr;
@@ -130,9 +130,9 @@ extern "C" void *OAGGraphExchangeThreadUses(void *uses) {
     return std::exchange(activeUses, static_cast<ThreadUses *>(uses));
 }
 
-// True while a rule that has a value from an earlier evaluation is evaluated again because an input changed. Rules
-// read it (with `changed` and `hasValue`) to decide whether to redo their work, including work that depends on state
-// the graph does not see, such as the boxes of dynamic properties.
+// True while a rule with a value runs again because an input changed, and, as on macOS, after an invalidating mutation
+// of its body. Rules read it (with `changed` and `hasValue`) to decide whether to redo their work, including work that
+// depends on state the graph does not see, such as the boxes of dynamic properties.
 bool OAGGraphCurrentAttributeWasModified(void) {
     return updatingAttributeWasStale;
 }
@@ -274,6 +274,8 @@ struct StoredAttribute {
     bool refreshing = false;
     // Stale after a subgraph update with a cancel in it: updates and dirty checks leave it until it is marked again.
     bool settled = false;
+    // An invalidating mutation of the body that no run has finished since.
+    bool selfModified = false;
     // The key of the attribute in cachedAttributes, while it is there.
     std::optional<CacheKey> cacheKey;
     // Where it waits to be destroyed: with `data`, else with the graph of its owner subgraph (see adopt_locked).
@@ -341,8 +343,8 @@ struct TakenValue {
 
 // What strong reads still get of a destroyed attribute until the graph is destroyed: its last value, or, for an offset
 // or indirect one, what it read through.
-// A rule destroyed without a value has nothing to keep, so a strong read of it aborts, also when invalidateValue or
-// mutateBody(invalidating: true) dropped the value first. Upstream never destroys attributes and would run the rule.
+// A rule destroyed without a value has nothing to keep, so a strong read of it aborts, also when invalidateValue
+// dropped the value first. Upstream never destroys attributes and would run the rule.
 struct LeftValue {
     TakenValue value;
     OAGGraphRef graph;
@@ -602,11 +604,23 @@ TakenValue invalidate_value_locked(StoredAttribute *entry) {
     return taken;
 }
 
+// Called with attributeLock held, after an invalidating mutation of the body. As on macOS the value stays.
+void mark_modified_locked(StoredAttribute *entry) {
+    entry->selfModified = true;
+    if (entry->external) {
+        invalidate_value_locked(entry);
+    } else {
+        // The run of a rule that mutates its own body is the run that the mutation asks for.
+        if (!entry->updating) mark_stale_locked(entry);
+        invalidateObservers(entry);
+    }
+}
+
 // Called with attributeLock held. A value set from outside stands: a pending run of an external body, which an
 // invalidation asks for, must not replace it.
 void keep_set_value(StoredAttribute *entry) {
     if (!entry->external || entry->updating) return;
-    entry->needsEvaluation = false;
+    entry->needsEvaluation = entry->selfModified = false;
     clear_marks_above(entry);
 }
 
@@ -1513,9 +1527,8 @@ void OAGGraphMutateAttribute(OAGAttribute attribute,
     function(context, entry->body);
     if (invalidating) {
         pthread_mutex_lock(&attributeLock);
-        TakenValue taken = invalidate_value_locked(entry);
+        mark_modified_locked(entry);
         pthread_mutex_unlock(&attributeLock);
-        taken.destroy();
         notify_invalidation(attribute);
     }
 }
@@ -1830,7 +1843,8 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
             continue;
         }
         const bool wasStale = entry->hasValue;
-        entry->wasStale = wasStale;
+        const bool modified = wasStale || entry->selfModified;
+        entry->wasStale = modified;
         entry->updating = true;
         entry->previousUpdate = entry->update;
         entry->update = ++updateCount;
@@ -1839,7 +1853,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         const OAGAttribute previous = updatingAttribute;
         const bool previousWasStale = updatingAttributeWasStale;
         updatingAttribute = attribute;
-        updatingAttributeWasStale = wasStale;
+        updatingAttributeWasStale = modified;
         const void *previousSubgraph = updatingSubgraph;
         updatingSubgraph = OAGSubgraphGetCurrent();
         const bool previousCallbackOnly = std::exchange(updatingCallbackOnly, false);
@@ -1868,7 +1882,11 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         entry->evaluated = true;
         clear_marks_above(entry);
         drop_given_up_inputs(entry);
-        if (cancelled) leave_cancelled_locked(entry);
+        if (cancelled) {
+            leave_cancelled_locked(entry);
+        } else {
+            entry->selfModified = false;
+        }
         // Ending the use runs destroy() and deinitializers, which may take the value away: evaluate again then, and
         // only then. A run that ended without a value, or an input they changed, could go on for ever.
         const bool hadValue = entry->hasValue;
@@ -2041,6 +2059,7 @@ static OAGValueState value_state_locked(OAGAttribute attribute) {
         if (is_stale_locked(entry)) state |= OAGValueStateDirty;
         if (entry->updating || entry->refreshing) state |= OAGValueStateUpdating;
         if (entry->hasValue) state |= OAGValueStateValueExists;
+        if (entry->selfModified) state |= OAGValueStateSelfModified;
         if (entry->ruleIndex != 0 && (OAGSwiftRuleFlags(entry->ruleIndex) & OAGAttributeTypeFlagsMainThread) != 0) {
             state |= OAGValueStateMainThread;
         }
@@ -2370,7 +2389,8 @@ bool update_inputs_locked(StoredAttribute *rule) {
         }
     }
     if (!rule->cancelled || has_news_locked(rule)) return true;
-    rule->needsEvaluation = rule->cancelled = false;
+    // As on macOS, a rule that is cleaned without running is no longer modified either.
+    rule->needsEvaluation = rule->cancelled = rule->selfModified = false;
     return false;
 }
 }
