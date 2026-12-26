@@ -1662,6 +1662,17 @@ OAGAttribute current_reader() {
     return OAG::Graph::updates_are_hidden() ? OAGAttributeNil : updatingAttribute;
 }
 
+// Called with attributeLock held, after a cancelled run. The rule stays stale, and its inputs are as new to its next run
+// as they were to this one.
+void leave_cancelled_locked(StoredAttribute *rule) {
+    rule->needsEvaluation = true;
+    for (const auto &[input, observer] : rule->inputs) {
+        for (Seen *seen : {&observer->read, &observer->known}) {
+            if (seen->update == rule->update) seen->generation = seen->previousGeneration;
+        }
+    }
+}
+
 // Reads `attribute` and records it as the input `readAs` of `recorder`; a nil or destroyed recorder records nothing. A
 // weak read of a destroyed attribute gives no value; a strong one is a programming error, unless it may be refused
 // (`refuse`, for setting a part and prefetching), which then gives no value either. With `uncountedRerun` an evaluation
@@ -1775,8 +1786,10 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         const void *previousSubgraph = updatingSubgraph;
         updatingSubgraph = OAGSubgraphGetCurrent();
         const bool previousCallbackOnly = std::exchange(updatingCallbackOnly, false);
+        bool cancelled;
         {
-            const OAG::Graph::UpdateScope scope(entry->data, entry->graph);
+            OAG::Graph::UpdateScope scope(entry->data, entry->graph);
+            scope.catches_cancel = true;
             if (entry->data != nullptr) {
                 if (!(uncountedRerun && wasStale)) ++entry->data->updates;
                 if (entry->graph != nullptr && OAGSwiftMainThreadHandlerGraph() == entry->graph &&
@@ -1785,7 +1798,10 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
                 }
             }
             OAGSwiftUpdateRule(entry->ruleIndex, entry->body, attribute);
+            cancelled = scope.cancelled;
         }
+        // A rule that this one runs for is cancelled too.
+        if (bool *outer = cancelled ? OAG::Graph::cancel_flag() : nullptr) *outer = true;
         updatingAttribute = previous;
         updatingAttributeWasStale = previousWasStale;
         updatingSubgraph = previousSubgraph;
@@ -1795,6 +1811,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         entry->evaluated = true;
         clear_marks_above(entry);
         drop_given_up_inputs(entry);
+        if (cancelled) leave_cancelled_locked(entry);
         // Ending the use runs destroy() and deinitializers, which may take the value away: evaluate again then, and
         // only then. A run that ended without a value, or an input they changed, could go on for ever.
         const bool hadValue = entry->hasValue;
@@ -2228,7 +2245,8 @@ void OAGGraphWithUpdate(
     pthread_mutex_unlock(&attributeLock);
     {
         // No transaction of its own.
-        const OAG::Graph::UpdateScope scope(data, graph, false);
+        // Not const: a cancel in the callback may set its flag.
+        OAG::Graph::UpdateScope scope(data, graph, false);
         callback(context);
     }
     updatingAttribute = previous;

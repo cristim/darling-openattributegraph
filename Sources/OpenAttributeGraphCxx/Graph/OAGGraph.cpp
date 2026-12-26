@@ -252,6 +252,28 @@ bool OAGGraphHasDeadlinePassed() {
     return OAG::Graph::deadline_passed();
 }
 
+namespace {
+bool &cancel_flag() {
+    bool *flag = OAG::Graph::cancel_flag();
+    if (flag == nullptr) OAG::precondition_failure("no update is running on this thread");
+    return *flag;
+}
+}
+
+void OAGGraphCancelUpdate() {
+    cancel_flag() = true;
+}
+
+bool OAGGraphCancelUpdateIfNeeded() {
+    bool &cancelled = cancel_flag();
+    cancelled = cancelled || OAG::Graph::deadline_passed();
+    return cancelled;
+}
+
+bool OAGGraphUpdateWasCancelled() {
+    return cancel_flag();
+}
+
 // A subgraph invalidated while deferring is detached at once, and its attributes are destroyed at the end.
 bool OAGGraphBeginDeferringSubgraphInvalidation(OAGGraphRef graph) {
     if (graph->context.isInvalid()) {

@@ -72,6 +72,14 @@ bool OAG::Graph::deadline_passed() OAG_NOEXCEPT {
     return scope != nullptr && scope->_graph != nullptr && now() >= scope->_graph->earliest_deadline();
 }
 
+bool *OAG::Graph::cancel_flag() OAG_NOEXCEPT {
+    auto *innermost = static_cast<UpdateScope *>(frame_of(pthread_getspecific(current_key())));
+    for (auto *scope = innermost; scope != nullptr; scope = static_cast<UpdateScope *>(frame_of(scope->_previous))) {
+        if (scope->catches_cancel) return &scope->cancelled;
+    }
+    return innermost != nullptr ? &innermost->cancelled : nullptr;
+}
+
 bool OAG::Graph::updates_are_hidden() OAG_NOEXCEPT {
     void *value = pthread_getspecific(current_key());
     return value != frame_of(value);

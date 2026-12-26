@@ -118,6 +118,20 @@ OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 bool OAGGraphHasDeadlinePassed(void);
 
+// The three below abort on a thread that runs no update.
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+void OAGGraphCancelUpdate(void);
+
+// Cancels if the deadline has passed. True if the update is cancelled.
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+bool OAGGraphCancelUpdateIfNeeded(void);
+
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+bool OAGGraphUpdateWasCancelled(void);
+
 #if OAG_TARGET_OS_DARWIN
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT

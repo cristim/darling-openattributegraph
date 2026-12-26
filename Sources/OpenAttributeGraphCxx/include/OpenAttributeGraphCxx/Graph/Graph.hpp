@@ -141,6 +141,9 @@ public:
         ~UpdateScope() OAG_NOEXCEPT;
         UpdateScope(const UpdateScope &) = delete;
         UpdateScope &operator=(const UpdateScope &) = delete;
+        // Set for a rule run: a cancel inside is its own. A callback or a transaction passes it to the run around it.
+        bool catches_cancel = false;
+        bool cancelled = false;
     private:
         friend class Graph;
         const Graph * _Nullable _graph;
@@ -170,6 +173,8 @@ public:
     uint64_t earliest_deadline() const OAG_NOEXCEPT;
     // False outside an update.
     static bool deadline_passed() OAG_NOEXCEPT;
+    // What a cancel on this thread sets: the flag of the innermost rule run, else of the innermost update. Null outside.
+    static bool * _Nullable cancel_flag() OAG_NOEXCEPT;
 
     #if OAG_OBJC_FOUNDATION
     static CFTypeRef description(const Graph * _Nullable graph, NSDictionary* dic);
