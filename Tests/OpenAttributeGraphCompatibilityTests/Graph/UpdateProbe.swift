@@ -1,12 +1,12 @@
 //
-//  CancelProbe.swift
+//  EntryProbe.swift
 //  OpenAttributeGraphCompatibilityTests
 //
-//  Measurements of cancelled updates and deadlines only, never for a pull request: prints "PROBE <question> <value>",
-//  asserts nothing. To run it, commit it as Graph/UpdateProbe.swift on a probe/* branch: probe.sh runs each g_ test in
-//  its own process. A missing last line means an abort or the alarm: that is a result.
-//  The C signatures are not in any public header, so they are guesses: read the q00 lines first. The graph is always
-//  passed, which a function without parameters ignores.
+//  Measurements for the remaining entry points, never for a pull request: prints "PROBE qNN <value>", asserts nothing.
+//  To run it, commit it as Graph/UpdateProbe.swift on a probe/* branch: probe.sh runs each g_ test in its own process.
+//  A missing last line means an abort or the alarm: that is a result.
+//  The C signatures are in no public header, so they are guesses: a crash in q07 to q13 may only mean a wrong guess.
+//  If the framework's interface lacks Attribute(_:initialValue:) (exported by Apple), delete the g_q01 to g_q03 tests.
 
 import Foundation
 import Testing
@@ -26,25 +26,36 @@ private func symbol<T>(_ name: String, _: T.Type) -> T {
     return unsafeBitCast(address, to: T.self)
 }
 
-private func handle(_ graph: Graph) -> Handle { Unmanaged.passUnretained(graph).toOpaque() }
+private func handle(_ object: AnyObject) -> Handle { Unmanaged.passUnretained(object).toOpaque() }
 
-// The graph that the C calls are given.
-private var target: Handle!
+// MARK: - C entry points
 
-private func cancel() {
-    typealias F = @convention(c) (Handle) -> Void
-    symbol("AGGraphCancelUpdate", F.self)(target)
+@_silgen_name("AGGraphWithoutUpdate")
+private func agWithoutUpdate(_ body: () -> Void)
+
+@_silgen_name("AGGraphWithMainThreadHandler")
+private func agWithMainThreadHandler(_ graph: Handle, _ body: () -> Void, _ handler: (() -> Void) -> Void)
+
+private struct Closure {
+    var thunk: UInt
+    var context: UInt
 }
 
-private func cancelIfNeeded() -> Bool {
-    typealias F = @convention(c) (Handle) -> Bool
-    return symbol("AGGraphCancelUpdateIfNeeded", F.self)(target)
+@_silgen_name("AGRetainClosure")
+private func agRetainClosure(_ body: @escaping () -> Void) -> Closure
+
+@_silgen_name("AGReleaseClosure")
+private func agReleaseClosure(_ closure: Closure)
+
+@_silgen_name("AGGraphInternAttributeType")
+private func agIntern(_ context: Handle, _ body: Any.Type, _ make: () -> UnsafeRawPointer) -> UInt32
+
+private func registerDependency(_ attribute: AnyAttribute) {
+    typealias F = @convention(c) (UInt32) -> Void
+    symbol("AGGraphRegisterDependency", F.self)(attribute.rawValue)
 }
 
-private func wasCancelled() -> Bool {
-    typealias F = @convention(c) (Handle) -> Bool
-    return symbol("AGGraphUpdateWasCancelled", F.self)(target)
-}
+private func stateBits(_ attribute: AnyAttribute) -> UInt32 { UInt32(attribute.valueState.rawValue) }
 
 private func anyChanged() -> Bool {
     typealias F = @convention(c) (UnsafePointer<UInt32>, Int) -> Bool
@@ -52,30 +63,20 @@ private func anyChanged() -> Bool {
     return symbol("AGGraphAnyInputsChanged", F.self)(&none, 0)
 }
 
-private func setDeadline(_ value: UInt64, _ graph: Handle? = nil) {
-    typealias F = @convention(c) (Handle, UInt64) -> Void
-    symbol("AGGraphSetDeadline", F.self)(graph ?? target, value)
+private func currentSubgraph() -> Handle? {
+    typealias F = @convention(c) () -> Handle?
+    return symbol("AGSubgraphGetCurrent", F.self)()
 }
 
-private func deadline(_ graph: Handle? = nil) -> UInt64 {
-    typealias F = @convention(c) (Handle) -> UInt64
-    return symbol("AGGraphGetDeadline", F.self)(graph ?? target)
+private func setCurrentSubgraph(_ subgraph: Handle?) {
+    typealias F = @convention(c) (Handle?) -> Void
+    symbol("AGSubgraphSetCurrent", F.self)(subgraph)
 }
 
-private func passed() -> Bool {
-    typealias F = @convention(c) (Handle) -> Bool
-    return symbol("AGGraphHasDeadlinePassed", F.self)(target)
+private func subgraphOf(_ attribute: AnyAttribute) -> Handle? {
+    typealias F = @convention(c) (UInt32) -> Handle?
+    return symbol("AGGraphGetAttributeSubgraph2", F.self)(attribute.rawValue)
 }
-
-private func now() -> UInt64 {
-    #if canImport(Darwin)
-    mach_absolute_time()
-    #else
-    DispatchTime.now().uptimeNanoseconds
-    #endif
-}
-
-private let farAway: UInt64 = 1 << 62
 
 // MARK: - Rules
 
@@ -85,16 +86,13 @@ private var runs: [String: Int] = [:]
 private struct Step: StatefulRule {
     typealias Value = Int
 
-    let question: String
     let label: String
     let body: (Step, Int) -> Void
 
     mutating func updateValue() {
         let n = (runs[label] ?? 0) + 1
         runs[label] = n
-        probe("\(question).run", "\(label)#\(n) had=\(old) wasCancelled=\(wasCancelled()) modified=\(AnyAttribute.currentWasModified)")
         body(self, n)
-        probe("\(question).end", "\(label)#\(n) value=\(old) wasCancelled=\(wasCancelled())")
     }
 
     var old: String { hasValue ? "\(value)" : "none" }
@@ -102,64 +100,27 @@ private struct Step: StatefulRule {
     func store(_ new: Int) { value = new }
 }
 
-/// Has an initial value, and cancels in its first run.
-private struct Initial: StatefulRule {
-    typealias Value = Int
+private func rule(_ label: String, _ body: @escaping (Step, Int) -> Void) -> Attribute<Int> {
+    Attribute(Step(label: label, body: body))
+}
 
-    static var initialValue: Int? { 5 }
+private struct Seeded: Rule {
     let source: Attribute<Int>
 
-    mutating func updateValue() {
-        let n = (runs["a"] ?? 0) + 1
-        runs["a"] = n
-        probe("q04.run", "a#\(n) had=\(hasValue ? "\(value)" : "none") modified=\(AnyAttribute.currentWasModified)")
-        let read = source.value
-        if n == 1 { cancel() }
-        value = 100 + read
-    }
-}
-
-private func rule(_ question: String, _ label: String, _ body: @escaping (Step, Int) -> Void) -> Attribute<Int> {
-    Attribute(Step(question: question, label: label, body: body))
-}
-
-/// Stores its input, and cancels before or after that in the runs that `cancels` names.
-private enum Store { case before, after, never }
-
-private func canceller(
-    _ question: String,
-    _ label: String,
-    _ input: Attribute<Int>,
-    store: Store = .after,
-    cancels: @escaping (Int) -> Bool = { $0 == 2 }
-) -> Attribute<Int> {
-    rule(question, label) { step, n in
-        let (read, changed) = input.changedValue()
-        probe("\(question).input", "\(label)#\(n) \(read) changed=\(changed) any=\(anyChanged())")
-        if store == .before { step.store(100 + read) }
-        if cancels(n) {
-            cancel()
-            probe("\(question).cancelled", "\(label)#\(n) wasCancelled=\(wasCancelled()) value=\(step.old)")
-        }
-        if store == .after || (store == .never && !cancels(n)) { step.store(100 + read) }
+    var value: Int {
+        probe("q01.run", "Rule input=\(source.value)")
+        return source.value
     }
 }
 
 private func state(_ question: String, _ label: String, _ attribute: Attribute<Int>) {
-    probe("\(question).state", "\(label) state=\(attribute.valueState.rawValue) hasValue=\(attribute.hasValue) runs=\(runs[label] ?? 0)")
+    probe(question, "\(label) state=\(stateBits(attribute.identifier)) hasValue=\(attribute.hasValue) runs=\(runs[label] ?? 0)")
 }
 
 private func read(_ question: String, _ label: String, _ attribute: Attribute<Int>) {
-    probe("\(question).reading", label)
+    probe(question, "reading \(label)")
     let (value, changed) = attribute.changedValue()
-    probe("\(question).read", "\(label) value=\(value) changed=\(changed)")
-    state(question, label, attribute)
-}
-
-private func onThread(_ question: String, _ body: @escaping () -> Void) {
-    let done = DispatchSemaphore(value: 0)
-    Thread { body(); done.signal() }.start()
-    if done.wait(timeout: .now() + 5) == .timedOut { probe("\(question).thread", "blocked for 5 s") }
+    probe(question, "\(label) value=\(value) changed=\(changed) runs=\(runs[label] ?? 0)")
 }
 
 /// A graph and an applied subgraph, under an alarm.
@@ -167,225 +128,459 @@ private func scene(_ body: (Graph, Subgraph) -> Void) {
     alarm(20)
     let graph = Graph()
     let subgraph = Subgraph(graph: graph)
-    target = handle(graph)
     subgraph.apply { body(graph, subgraph) }
     withExtendedLifetime((graph, subgraph)) {}
 }
 
-/// A canceller with a value, its input changed, read while cancelling and twice afterwards.
-private func cancelThenReread(_ question: String, store: Store) {
+private func seeded(_ question: String, stores: Int?) {
     scene { _, _ in
         let input = Attribute(value: 1)
-        let a = canceller(question, "a", input, store: store)
-        read(question, "a", a)
-        input.value = 2
-        read(question, "a", a)
-        read(question, "a", a)
-        read(question, "a", a)
-    }
-}
-
-/// `inner` cancels in its second run; `outer` reads it and stores ten times what it read.
-private func chain(_ question: String, outerFirst: Bool) {
-    scene { _, _ in
-        let input = Attribute(value: 1)
-        let inner = canceller(question, "inner", input)
-        let outer = rule(question, "outer") { step, n in
-            let (read, changed) = inner.changedValue()
-            probe("\(question).got", "outer#\(n) \(read) changed=\(changed) wasCancelled=\(wasCancelled())")
-            step.store(10 * read)
+        let step = Step(label: "a") { step, n in
+            probe(question, "run#\(n) had=\(step.old) modified=\(AnyAttribute.currentWasModified) input=\(input.value)")
+            if let stores { step.store(stores + input.value) }
         }
-        if outerFirst { read(question, "outer", outer) } else { read(question, "inner", inner) }
-        input.value = 2
-        read(question, "outer", outer)
-        state(question, "inner", inner)
-        read(question, "outer", outer)
-        state(question, "inner", inner)
-    }
-}
-
-/// The deadline `value` during one read of a rule that has a value and asks to be cancelled if needed.
-private func ifNeeded(_ question: String, _ value: @escaping () -> UInt64) {
-    scene { graph, _ in
-        let input = Attribute(value: 1)
-        let a = rule(question, "a") { step, n in
-            let read = input.value
-            probe("\(question).before", "passed=\(passed()) deadline=\(deadline())")
-            let first = cancelIfNeeded()
-            probe("\(question).ifNeeded", "first=\(first) second=\(cancelIfNeeded()) wasCancelled=\(wasCancelled()) passed=\(passed())")
-            step.store(100 + read)
+        let a = Attribute(step, initialValue: 3)
+        state(question, "a", a)
+        let reader = rule("r") { r, n in
+            let (value, changed) = a.changedValue()
+            probe(question, "reader#\(n) \(value) changed=\(changed)")
+            r.store(value)
         }
-        read(question, "a", a)
+        read(question, "r", reader)
+        state(question, "a", a)
         input.value = 2
-        let d = value()
-        probe("\(question).set", d)
-        graph.withDeadline(d) { read(question, "a", a) }
-        probe("\(question).after", "deadline=\(deadline())")
-        read(question, "a", a)
+        read(question, "r", reader)
+        state(question, "a", a)
     }
 }
 
-/// Case C1: a subgraph invalidated by the rule holds an attribute whose destroy() takes the rule's value.
-private struct Taker: StatefulRule, ObservedAttribute {
+private struct Marked: StatefulRule {
     typealias Value = Int
 
-    let take: () -> Void
+    let question: String
+    var mark: Int
+    let source: Attribute<Int>
 
-    mutating func updateValue() { value = 1 }
-    mutating func destroy() { take() }
-}
-
-private func valueTaken(_ question: String, cancels: Bool) {
-    scene { graph, subgraph in
-        let input = Attribute(value: 1)
-        let doomed = Subgraph(graph: graph)
-        var a: Attribute<Int>!
-        let taker = doomed.apply {
-            Attribute(Taker(take: {
-                probe("\(question).destroy", "invalidating a")
-                a.invalidateValue()
-                probe("\(question).destroy", "a hasValue=\(a.hasValue)")
-            }))
-        }
-        a = rule(question, "a") { step, n in
-            let read = input.value
-            if n == 2 {
-                doomed.invalidate()
-                if cancels { cancel() }
-            }
-            step.store(40 + read)
-        }
-        probe("\(question).taker", taker.value)
-        read(question, "a", a)
-        input.value = 2
-        read(question, "a", a)
-        read(question, "a", a)
-        withExtendedLifetime((subgraph, doomed)) {}
+    mutating func updateValue() {
+        let me = AnyAttribute.current!
+        probe(question, "run mark=\(mark) state=\(stateBits(me)) modified=\(AnyAttribute.currentWasModified) input=\(source.value)")
+        value = mark
     }
 }
 
-private let bit = AnyAttribute.Flags(rawValue: 1)
-
-private func flagged(_ attributes: [Attribute<Int>]) {
-    for attribute in attributes {
-        attribute.flags = bit
-        _ = attribute.value
-    }
-}
-
-/// `outer` reads `a` (of `ext`) and `b`; the second run of `b` sets `ext`. With `cancels`, `outer` cancels its second run.
-private func setWhileInputsRun(_ question: String, cancels: Bool) {
+private func mutate(_ question: String, invalidating: Bool, evaluated: Bool = true) {
     scene { _, _ in
-        let ext = Attribute(value: 1)
         let input = Attribute(value: 1)
-        let a = rule(question, "a") { step, _ in step.store(10 * ext.value) }
-        let b = rule(question, "b") { step, n in
-            step.store(input.value)
-            if n == 3 { probe("\(question).set", ext.setValue(9)) }
-        }
-        let outer = rule(question, "outer") { step, n in
-            step.store(a.value + b.value)
-            if cancels, n == 2 { cancel() }
-        }
-        read(question, "outer", outer)
-        input.value = 2
-        read(question, "outer", outer)
-        input.value = 3
-        read(question, "outer", outer)
+        let a = Attribute(Marked(question: question, mark: 1, source: input))
+        if evaluated { read(question, "a", a) }
         state(question, "a", a)
-        read(question, "outer", outer)
+        a.mutateBody(as: Marked.self, invalidating: invalidating) { $0.mark += 1 }
+        state(question, "a", a)
+        read(question, "a", a)
+        state(question, "a", a)
+        input.value = 2
+        read(question, "a", a)
+        state(question, "a", a)
     }
 }
 
-/// A subgraph update in which a rule visited later sets the input of one visited before.
-private func setInSubgraphUpdate(_ question: String, cancels: Bool) {
-    scene { _, subgraph in
-        let ext = Attribute(value: 1)
+/// `user` registers `dependency` in the runs that `registers` names.
+private func depend(_ question: String, registers: @escaping (Int) -> Bool) {
+    scene { _, _ in
         let input = Attribute(value: 1)
-        let setter = rule(question, "setter") { step, n in
-            step.store(input.value)
-            if n == 2 { probe("\(question).set", ext.setValue(9)) }
+        let other = Attribute(value: 1)
+        let dependency = rule("d") { d, _ in d.store(input.value) }
+        let user = rule("u") { u, n in
+            let v = other.value
+            if registers(n) {
+                probe(question, "before register d.runs=\(runs["d"] ?? 0)")
+                registerDependency(dependency.identifier)
+                probe(question, "after register d.runs=\(runs["d"] ?? 0)")
+            }
+            probe(question, "u#\(n) other=\(v) anyChanged=\(anyChanged())")
+            u.store(n)
         }
-        let canceller = canceller(question, "canceller", input, cancels: { cancels && $0 == 2 })
-        let early = rule(question, "early") { step, _ in step.store(ext.value + input.value) }
-        let all = [("setter", setter), ("canceller", canceller), ("early", early)]
-        flagged(all.map(\.1))
+        read(question, "u", user)
+        read(question, "u", user)
         input.value = 2
-        for pass in 1 ... 2 {
-            probe("\(question).update", pass)
-            subgraph.update(flags: bit)
-            for (label, attribute) in all { state(question, label, attribute) }
-            probe("\(question).dirty", subgraph.isDirty(flags: bit))
+        state(question, "u", user)
+        read(question, "u", user)
+        other.value = 2
+        read(question, "u", user)
+        input.value = 3
+        state(question, "u", user)
+        read(question, "u", user)
+    }
+}
+
+private final class Token {}
+
+private struct Body: _AttributeBody {}
+
+private struct SeedRule: Rule {
+    let seed: Int
+    var value: Int { seed }
+}
+
+private struct Visitor: AttributeBodyVisitor {
+    mutating func visit<B: _AttributeBody>(body: UnsafePointer<B>) {
+        probe("q14", "visited \(B.self) stride=\(MemoryLayout<B>.stride)")
+        if B.self == SeedRule.self { probe("q14", "seed=\(UnsafeRawPointer(body).load(as: Int.self))") }
+    }
+}
+
+private func visit(_ label: String, _ attribute: () -> AnyAttribute) {
+    scene { _, _ in
+        let a = attribute()
+        var visitor = Visitor()
+        probe("q14", "visiting \(label)")
+        a.visitBody(&visitor)
+        probe("q14", "done \(label)")
+    }
+}
+
+/// `set` runs inside the second run of a rule; the value of `target` is printed afterwards.
+private func setting(
+    _ question: String,
+    _ set: @escaping (Attribute<Int>) -> Void
+) {
+    scene { _, _ in
+        let input = Attribute(value: 1)
+        let target = Attribute(value: 10)
+        let a = rule("a") { a, n in
+            let v = input.value
+            if n == 2 {
+                probe(question, "setting")
+                set(target)
+                probe(question, "returned")
+            }
+            a.store(v)
         }
+        read(question, "a", a)
+        probe(question, "target=\(target.value)")
+        input.value = 2
+        read(question, "a", a)
+        probe(question, "target=\(target.value)")
+        read(question, "a", a)
+    }
+}
+
+private struct Writer: StatefulRule {
+    typealias Value = Int
+
+    @Attribute var target: Int
+    let source: Attribute<Int>
+
+    mutating func updateValue() {
+        let v = source.value
+        probe("q23", "setting through the property wrapper")
+        target = 20
+        probe("q23", "returned")
+        value = v
     }
 }
 
 @MainActor
 @Suite(.enabled(if: compatibilityTestEnabled), .serialized)
 struct UpdateProbe {
-    @Test func g_u1_cancelled() { setWhileInputsRun("u1c", cancels: true) }
-    @Test func g_u1_plain() { setWhileInputsRun("u1p", cancels: false) }
-    @Test func g_u2_cancelled() { setInSubgraphUpdate("u2c", cancels: true) }
-    @Test func g_u2_plain() { setInSubgraphUpdate("u2p", cancels: false) }
-
-    // u3: an input's run reads for the rule that waits for it.
-    @Test func g_u3_readForOuter() {
+    // q01-q03: init(_:initialValue:).
+    @Test func g_q01_seedStores() { seeded("q01", stores: 100) }
+    @Test func g_q01_rule() {
         scene { _, _ in
-            let ext = Attribute(value: 1)
-            let input = Attribute(value: 1)
-            var outer: Attribute<Int>!
-            let b = rule("u3", "b") { step, n in
-                step.store(input.value)
-                if n == 2 { probe("u3.for", AnyRuleContext(attribute: outer.identifier)[ext]) }
+            let a = Attribute(Seeded(source: Attribute(value: 1)), initialValue: 3)
+            state("q01", "a", a)
+            read("q01", "a", a)
+        }
+    }
+    @Test func g_q02_seedNeverStored() { seeded("q02", stores: nil) }
+    @Test func g_q03_seedStoredAgain() { seeded("q03", stores: 2) }
+
+    // q04-q06: what a mutated body shows.
+    @Test func g_q04_mutateInvalidating() { mutate("q04", invalidating: true) }
+    @Test func g_q05_mutateQuietly() { mutate("q05", invalidating: false) }
+    @Test func g_q06_mutateNeverRun() { mutate("q06", invalidating: false, evaluated: false) }
+
+    // q07-q09: AGGraphRegisterDependency.
+    @Test func g_q07_registerAlways() { depend("q07", registers: { _ in true }) }
+    @Test func g_q08_registerFirstRunOnly() { depend("q08", registers: { $0 == 1 }) }
+    @Test func g_q09_registerOutside() {
+        scene { _, _ in
+            registerDependency(Attribute(value: 1).identifier)
+            probe("q09", "outside returned")
+        }
+    }
+    @Test func g_q09_registerSelf() {
+        scene { _, _ in
+            let a = rule("a") { a, _ in
+                registerDependency(AnyAttribute.current!)
+                a.store(1)
             }
-            outer = rule("u3", "outer") { step, _ in
-                _ = b.value
-                let (value, changed) = ext.changedValue()
-                probe("u3.ext", "\(value) changed=\(changed)")
-                step.store(value)
-            }
-            read("u3", "outer", outer)
-            ext.value = 2
-            input.value = 2
-            read("u3", "outer", outer)
+            read("q09", "a", a)
         }
     }
 
-    // u4: an input's run invalidates the subgraph of another input that is still to come.
-    @Test func g_u4_invalidated() {
-        scene { graph, _ in
+    // q10: AGGraphWithoutUpdate.
+    @Test func g_q10_withoutUpdate() {
+        scene { _, _ in
             let input = Attribute(value: 1)
-            let child = Subgraph(graph: graph)
-            var gone = false
-            let host = rule("u4", "host") { step, n in
-                step.store(input.value)
-                if n == 2 {
-                    gone = true
-                    child.invalidate()
+            let a = rule("a") { a, _ in
+                var v = 0
+                agWithoutUpdate {
+                    probe("q10", "inside current=\(AnyAttribute.current?.rawValue ?? 0) subgraph=\(currentSubgraph() != nil)")
+                    v = input.value
                 }
+                a.store(v)
             }
-            let c = child.apply { rule("u4", "c") { step, _ in step.store(100 + input.value) } }
-            let outer = rule("u4", "outer") { step, _ in
-                let first = host.value
-                step.store(gone ? first : first + c.value)
-            }
-            read("u4", "outer", outer)
+            read("q10", "a", a)
             input.value = 2
-            read("u4", "outer", outer)
-            probe("u4.runs", "c=\(runs["c"] ?? 0)")
-            withExtendedLifetime(child) {}
+            state("q10", "a", a)
+            read("q10", "a", a)
         }
     }
 
-    // u5: the order in which inputs are updated: by creation or by read.
-    @Test func g_u5_order() {
-        scene { _, _ in
-            let input = Attribute(value: 1)
-            let made = ["first", "second", "third"].map { label in canceller("u5", label, input, cancels: { _ in false }) }
-            let outer = rule("u5", "outer") { step, _ in step.store(made[1].value + made[2].value + made[0].value) }
-            read("u5", "outer", outer)
-            input.value = 2
-            read("u5", "outer", outer)
+    // q11: the argument order of AGGraphWithMainThreadHandler, guessed as (graph, body, handler).
+    @Test func g_q11_handler() {
+        scene { graph, _ in
+            let a = rule("a") { a, _ in a.store(1) }
+            agWithMainThreadHandler(handle(graph), {
+                probe("q11", "body entered")
+                read("q11", "a", a)
+            }, { work in
+                probe("q11", "handler entered")
+                work()
+                probe("q11", "handler done")
+            })
+            probe("q11", "returned")
         }
     }
+
+    // q12: AGRetainClosure and AGReleaseClosure.
+    @Test func g_q12_closure() {
+        alarm(20)
+        weak var weakToken: Token?
+        var storage: Closure
+        do {
+            let token = Token()
+            weakToken = token
+            storage = agRetainClosure { _ = token }
+        }
+        probe("q12", "after scope alive=\(weakToken != nil) thunk=\(storage.thunk != 0) context=\(storage.context != 0)")
+        agReleaseClosure(storage)
+        probe("q12", "after release alive=\(weakToken != nil)")
+    }
+
+    // q13: AGGraphInternAttributeType, guessed as (context, body type, make). The type is never run.
+    @Test func g_q13_intern() {
+        scene { graph, _ in
+            typealias F = @convention(c) (Handle) -> Handle
+            let context = symbol("AGGraphGetGraphContext", F.self)(handle(graph))
+            let words = UnsafeMutablePointer<UInt>.allocate(capacity: 16)
+            words.initialize(repeating: 0, count: 16)
+            words[0] = unsafeBitCast(Body.self as Any.Type, to: UInt.self)
+            words[1] = unsafeBitCast(Int.self as Any.Type, to: UInt.self)
+            for round in 1 ... 2 {
+                let index = agIntern(context, Body.self) {
+                    probe("q13", "make called in round \(round)")
+                    return UnsafeRawPointer(words)
+                }
+                probe("q13", "round \(round) index=\(index)")
+            }
+        }
+    }
+
+    // q14: visitBody.
+    @Test func g_q14_visitRule() { visit("rule") { Attribute(SeedRule(seed: 6)).identifier } }
+    @Test func g_q14_visitExternal() { visit("external") { Attribute(value: 6).identifier } }
+    @Test func g_q14_visitOffset() {
+        visit("offset") { Attribute(value: (1, 2)).unsafeOffset(at: 8, as: Int.self).identifier }
+    }
+    @Test func g_q14_visitIndirect() { visit("indirect") { IndirectAttribute(source: Attribute(value: 6)).identifier } }
+
+    // q15-q17: creation and the current subgraph.
+    @Test func g_q15_createWithoutSubgraph() {
+        alarm(20)
+        let graph = Graph()
+        setCurrentSubgraph(nil)
+        probe("q15", "current=\(currentSubgraph() != nil)")
+        let a = Attribute(value: 1)
+        probe("q15", "made value=\(a.value) subgraph=\(subgraphOf(a.identifier) != nil)")
+        withExtendedLifetime(graph) {}
+    }
+    @Test func g_q16_indirectWithoutSubgraph() {
+        scene { _, _ in
+            let source = Attribute(value: 1)
+            setCurrentSubgraph(nil)
+            probe("q16", "making")
+            let a = IndirectAttribute(source: source)
+            probe("q16", "made value=\(a.wrappedValue) subgraph=\(subgraphOf(a.identifier) != nil)")
+        }
+    }
+    @Test func g_q17_currentInRule() {
+        alarm(20)
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let a = subgraph.apply {
+            rule("a") { a, _ in
+                let current = currentSubgraph()
+                probe("q17", "in rule current=\(current != nil) own=\(current == handle(subgraph))")
+                let made = Attribute(value: 1)
+                probe("q17", "made own=\(subgraphOf(made.identifier) == handle(subgraph))")
+                a.store(1)
+            }
+        }
+        probe("q17", "outside current=\(currentSubgraph() != nil)")
+        read("q17", "a", a)
+        withExtendedLifetime((graph, subgraph)) {}
+    }
+
+    // q18: the optional subgraph of attributes that are not ordinary ones.
+    @Test func g_q18_subgraphOrNil() {
+        scene { graph, subgraph in
+            let pair = Attribute(value: (1, 2))
+            let offset = pair.unsafeOffset(at: 8, as: Int.self)
+            let indirect = IndirectAttribute(source: pair)
+            for (label, a) in [("plain", pair.identifier), ("offset", offset.identifier), ("indirect", indirect.identifier)] {
+                probe("q18", "\(label) own=\(subgraphOf(a) == handle(subgraph)) none=\(subgraphOf(a) == nil)")
+            }
+            let doomed = Subgraph(graph: graph)
+            let gone = doomed.apply { Attribute(value: 1) }
+            doomed.invalidate()
+            probe("q18", "destroyed none=\(subgraphOf(gone.identifier) == nil)")
+        }
+    }
+
+    // q19: weak attributes, live and dead.
+    @Test func g_q19_weakNames() {
+        scene { graph, _ in
+            let doomed = Subgraph(graph: graph)
+            let a = doomed.apply { Attribute(value: 1) }
+            let weak = AnyWeakAttribute(a.identifier)
+            probe("q19", "live description=\(weak) id=\(a.identifier) optional=\(AnyOptionalAttribute(weak).identifier.rawValue)")
+            probe("q19", "nil description=\(AnyWeakAttribute(nil))")
+            doomed.invalidate()
+            probe("q19", "dead description=\(weak)")
+            probe("q19", "dead optional=\(AnyOptionalAttribute(weak).identifier.rawValue)")
+        }
+    }
+
+    // q20: _External, which exports no initializer and no requirement getter.
+    @Test func g_q20_external() {
+        alarm(20)
+        guard let type = _typeByName("14AttributeGraph9_ExternalV") as? any _AttributeBody.Type else {
+            probe("q20", "no type")
+            return
+        }
+        probe("q20", "mode=\(type.comparisonMode) flags=\(type.flags)")
+        probe("q20", "External<Int> mode=\(External<Int>.comparisonMode) flags=\(External<Int>.flags)")
+        func describe<T: _AttributeBody>(_: T.Type) -> String { String(describing: unsafeBitCast((), to: T.self)) }
+        probe("q20", "description=\(describe(type))")
+        probe("q20", "External<Int> description=\(External<Int>())")
+    }
+
+    // q21-q35: setting a value while a rule runs. An abort is the answer.
+    @Test func g_q21_setValue() { setting("q21") { probe("q21", "changed=\($0.setValue(20))") } }
+    @Test func g_q22_valueAssign() { setting("q22") { $0.value = 20 } }
+    @Test func g_q23_wrappedValue() {
+        scene { _, _ in
+            let target = Attribute(value: 10)
+            let a = Attribute(Writer(target: target, source: Attribute(value: 1)))
+            read("q23", "a", a)
+            probe("q23", "target=\(target.value)")
+        }
+    }
+    @Test func g_q24_setEqual() { setting("q24") { probe("q24", "changed=\($0.setValue(10))") } }
+    @Test func g_q25_withoutUpdate() { setting("q25") { target in Graph.withoutUpdate { target.value = 20 } } }
+    @Test func g_q26_updateCallback() {
+        scene { graph, _ in
+            let target = Attribute(value: 10)
+            let a = rule("a") { a, _ in a.store(target.value) }
+            read("q26", "a", a)
+            graph.onUpdate {
+                probe("q26", "setting from the update callback")
+                target.value = 20
+                probe("q26", "returned")
+            }
+            let b = rule("b") { b, _ in b.store(1) }
+            read("q26", "b", b)
+            read("q26", "a", a)
+        }
+    }
+    @Test func g_q27_otherGraph() {
+        alarm(20)
+        let other = Graph()
+        let elsewhere = Subgraph(graph: other)
+        let far = elsewhere.apply { Attribute(value: 10) }
+        setting("q27") { _ in far.value = 20 }
+        withExtendedLifetime((other, elsewhere)) {}
+    }
+    @Test func g_q28_madeInTheRun() {
+        setting("q28") { _ in
+            let made = Attribute(value: 1)
+            made.value = 20
+            probe("q28", "made=\(made.value)")
+        }
+    }
+    @Test func g_q29_noValueYet() {
+        setting("q29") { _ in
+            let made = Attribute<Int>(type: Int.self)
+            probe("q29", "changed=\(made.setValue(20))")
+        }
+    }
+    @Test func g_q30_indirect() {
+        setting("q30") { target in
+            let indirect = IndirectAttribute(source: target)
+            indirect.wrappedValue = 20
+        }
+    }
+    @Test func g_q31_part() {
+        scene { _, _ in
+            let pair = Attribute(value: (1, 2))
+            let part = pair.unsafeOffset(at: 8, as: Int.self)
+            let a = rule("a") { a, _ in
+                probe("q31", "setting")
+                part.value = 20
+                probe("q31", "returned")
+                a.store(1)
+            }
+            read("q31", "a", a)
+        }
+    }
+    @Test func g_q32_contextClosure() {
+        scene { _, _ in
+            let target = Attribute(value: 10)
+            let a = rule("a") { a, _ in a.store(1) }
+            read("q32", "a", a)
+            AnyRuleContext(attribute: a.identifier).update {
+                probe("q32", "setting")
+                target.value = 20
+                probe("q32", "returned target=\(target.value)")
+            }
+        }
+    }
+    @Test func g_q33_mainThreadHandler() {
+        scene { graph, _ in
+            let target = Attribute(value: 10)
+            let a = rule("a") { a, _ in
+                probe("q33", "setting")
+                target.value = 20
+                probe("q33", "returned")
+                a.store(1)
+            }
+            graph.withMainThreadHandler({ work in
+                probe("q33", "handler")
+                work()
+            }, do: { read("q33", "a", a) })
+        }
+    }
+    @Test func g_q34_otherThread() {
+        setting("q34") { target in
+            let done = DispatchSemaphore(value: 0)
+            Thread {
+                target.value = 20
+                done.signal()
+            }.start()
+            if done.wait(timeout: .now() + 5) == .timedOut { probe("q34", "blocked for 5 s") }
+        }
+    }
+    @Test func g_q35_invalidateInRule() { setting("q35") { $0.invalidateValue() } }
 }
