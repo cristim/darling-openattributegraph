@@ -16,6 +16,8 @@ extern "C" void swift_release(void *object);
 namespace {
 // Guards the context lists of all graphs and, against a delivery, their update callbacks.
 pthread_mutex_t contextsLock = PTHREAD_MUTEX_INITIALIZER;
+// Those with a context. Guarded by contextsLock.
+std::vector<const OAG::Graph *> &liveGraphs = *new std::vector<const OAG::Graph *>;
 }
 
 OAG::Graph::Context &OAG::Graph::Context::from_cf(OAGGraphRef storage) OAG_NOEXCEPT {
@@ -35,6 +37,7 @@ _needsUpdate(0),
 _deadline(UINT64_MAX),
 _isInvalid(false) {
     pthread_mutex_lock(&contextsLock);
+    if (graph._contexts.empty()) liveGraphs.push_back(&graph);
     graph._contexts.push_back(this);
     pthread_mutex_unlock(&contextsLock);
 }
@@ -43,6 +46,7 @@ OAG::Graph::Context::~Context() OAG_NOEXCEPT {
     pthread_mutex_lock(&contextsLock);
     auto &contexts = _graph->_contexts;
     contexts.erase(std::remove(contexts.begin(), contexts.end(), this), contexts.end());
+    if (contexts.empty()) liveGraphs.erase(std::remove(liveGraphs.begin(), liveGraphs.end(), _graph), liveGraphs.end());
     if (needs_update()) {
         _graph->needsUpdate = std::any_of(contexts.begin(), contexts.end(), [](auto *c) { return c->needs_update(); });
     }
@@ -82,6 +86,14 @@ void OAG::Graph::Context::set_needs_update() OAG_NOEXCEPT {
     _needsUpdate = 1;
     _graph->needsUpdate = true;
     pthread_mutex_unlock(&contextsLock);
+}
+
+std::vector<const OAG::Graph *> OAG::Graph::live_graphs() {
+    pthread_mutex_lock(&contextsLock);
+    auto result = liveGraphs;
+    pthread_mutex_unlock(&contextsLock);
+    std::sort(result.begin(), result.end(), [](const auto *lhs, const auto *rhs) { return lhs->id > rhs->id; });
+    return result;
 }
 
 bool OAG::Graph::has_contexts() const OAG_NOEXCEPT {

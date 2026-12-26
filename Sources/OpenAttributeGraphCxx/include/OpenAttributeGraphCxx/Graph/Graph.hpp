@@ -177,6 +177,8 @@ public:
     static bool deadline_passed() OAG_NOEXCEPT;
     // What a cancel on this thread sets: the flag of the innermost rule run, else of the innermost update. Null outside.
     static bool * _Nullable cancel_flag() OAG_NOEXCEPT;
+    // The graphs that have a context, newest first (GraphContext.cpp).
+    static std::vector<const Graph *> live_graphs();
     // The rules that this thread is running, innermost first, hidden ones too.
     static std::vector<OAGAttribute> running_rules();
 
