@@ -1189,7 +1189,6 @@ std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraph
             if (!isRule || entry->updating || (entry->evaluated && !entry->needsEvaluation)) continue;
         }
         // An apply or update keeps what it lists, also if its own callbacks invalidate it.
-        hold_locked(entry->queue);
         result.push_back(entry->id);
     }
     pthread_mutex_unlock(&attributeLock);
