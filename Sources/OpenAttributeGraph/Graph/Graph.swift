@@ -265,6 +265,12 @@ extension Graph {
     }
 }
 
+// The C entry point, with each closure as two words. The argument order was measured on macOS.
+@_silgen_name("OAGGraphWithMainThreadHandler")
+public func OAGGraphWithMainThreadHandler(_ graph: Graph, _ body: () -> Void, _ handler: (() -> Void) -> Void) {
+    graph.withMainThreadHandler(handler, do: body)
+}
+
 extension Graph {
     @_transparent
     public func startProfiling() {
