@@ -490,17 +490,17 @@ struct UpdateProbe {
         probe("inputOrder", "start")
         let p = make(a, 1), q = make(a, 2), r = make(a, 3)
         n.attributes = [(p.identifier.rawValue, "p"), (q.identifier.rawValue, "q"), (r.identifier.rawValue, "r")]
-        let one = sum(a, r, p, q), two = sum(a, q, r, p)
-        n.attributes += [(one.identifier.rawValue, "rpq"), (two.identifier.rawValue, "qrp")]
-        _ = two.value
-        _ = one.value
-        probe("inputOrder.rpq", n.search(one.identifier, .searchInputs))
-        probe("inputOrder.qrp", n.search(two.identifier, .searchInputs))
+        let rpq = sum(a, r, p, q), qrp = sum(a, q, r, p)
+        n.attributes += [(rpq.identifier.rawValue, "rpq"), (qrp.identifier.rawValue, "qrp")]
+        _ = qrp.value
+        _ = rpq.value
+        probe("inputOrder.rpq", n.search(rpq.identifier, .searchInputs))
+        probe("inputOrder.qrp", n.search(qrp.identifier, .searchInputs))
         probe("inputOrder.outputs", n.search(p.identifier, .searchOutputs))
         r.value = 9
-        _ = one.value
-        _ = two.value
-        probe("inputOrder.again.rpq", n.search(one.identifier, .searchInputs))
+        _ = rpq.value
+        _ = qrp.value
+        probe("inputOrder.again.rpq", n.search(rpq.identifier, .searchInputs))
         probe("inputOrder.again.outputs", n.search(p.identifier, .searchOutputs))
         withExtendedLifetime((graph, n)) {}
     }
