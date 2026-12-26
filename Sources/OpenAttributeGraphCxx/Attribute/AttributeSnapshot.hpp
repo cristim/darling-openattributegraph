@@ -1,0 +1,36 @@
+//
+//  AttributeSnapshot.hpp
+//  OpenAttributeGraphCxx
+
+#ifndef AttributeSnapshot_hpp
+#define AttributeSnapshot_hpp
+
+#include <OpenAttributeGraph/OAGAttribute.h>
+#include <vector>
+
+// Plain data taken under the attribute lock: type names and objects are made after it is released.
+namespace OAG {
+namespace swift {
+class metadata;
+}
+
+struct InputSnapshot {
+    // As the rule read it: maybe an offset or indirect attribute. The types are those of its source.
+    OAGAttribute id;
+    const swift::metadata * _Nullable bodyType;
+    const swift::metadata * _Nullable valueType;
+    bool changed;
+};
+
+struct FrameSnapshot {
+    OAGAttribute id;
+    const swift::metadata * _Nonnull bodyType;
+    const swift::metadata * _Nonnull valueType;
+    std::vector<InputSnapshot> inputs;
+};
+
+// `rule` is one of Graph::running_rules().
+FrameSnapshot snapshot_frame(OAGAttribute rule);
+} /* OAG */
+
+#endif /* AttributeSnapshot_hpp */

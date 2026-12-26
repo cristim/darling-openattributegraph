@@ -5,6 +5,7 @@
 #include <OpenAttributeGraph/OAGAttribute.h>
 #include <OpenAttributeGraph/OAGComparison.h>
 #include <OpenAttributeGraph/OAGSubgraph.h>
+#include "AttributeSnapshot.hpp"
 #include "AttributeUse.hpp"
 #include "../Graph/OAGTree.hpp"
 #include <OpenAttributeGraphCxx/Attribute/AttributeID.hpp>
@@ -1863,6 +1864,7 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         {
             OAG::Graph::UpdateScope scope(entry->data, entry->graph);
             scope.catches_cancel = true;
+            scope.rule = attribute;
             if (entry->data != nullptr) {
                 if (!(uncountedRerun && rerun)) ++entry->data->updates;
                 if (entry->graph != nullptr && OAGSwiftMainThreadHandlerGraph() == entry->graph &&
@@ -2412,6 +2414,7 @@ bool update_inputs_locked(StoredAttribute *rule) {
         {
             OAG::Graph::UpdateScope scope(rule->data, rule->graph, false);
             scope.catches_cancel = true;
+            scope.rule = rule->id;
             get_value(id, id, OAGAttributeNil, 0, type, true, false, uncounted);
             cancelled = scope.cancelled;
         }
@@ -2427,6 +2430,28 @@ bool update_inputs_locked(StoredAttribute *rule) {
     rule->needsEvaluation = rule->cancelled = rule->selfModified = false;
     return false;
 }
+}
+
+OAG::FrameSnapshot OAG::snapshot_frame(OAGAttribute rule) {
+    pthread_mutex_lock(&attributeLock);
+    // It is running, so the use of its evaluation keeps it.
+    const auto *entry = findAttribute(rule);
+    FrameSnapshot frame{rule, entry->bodyType, entry->type, {}};
+    // While its inputs are brought up to date, its latest run is still the one before.
+    const uint64_t lastUpdate = entry->updating ? entry->previousUpdate : entry->update;
+    for (const auto &[input, observer] : inputs_locked(entry, nullptr, 0)) {
+        // The dependency of an indirect attribute has a record under the same id.
+        if (input != record_holder_locked(observer->readAs)) continue;
+        // As on macOS, an input stays listed until the end of the first run that does not read it.
+        if (!observer->explicitInput && observer->known.update < lastUpdate) continue;
+        const uint64_t seen = entry->updating && observer->known.update == entry->update
+            ? observer->known.previousGeneration : observer->known.generation;
+        frame.inputs.push_back({observer->readAs, input->bodyType, input->type, seen != input->generation});
+    }
+    pthread_mutex_unlock(&attributeLock);
+    std::sort(frame.inputs.begin(), frame.inputs.end(),
+              [](const auto &lhs, const auto &rhs) { return lhs.id < rhs.id; });
+    return frame;
 }
 
 // The inputs are those the rule read and those of OAGGraphAddInput: a rule whose inputs did not change may skip its
