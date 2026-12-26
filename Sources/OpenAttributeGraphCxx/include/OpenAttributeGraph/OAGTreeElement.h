@@ -26,7 +26,13 @@ typedef struct {
     uint64_t reserved;
 } OAGTreeElementChildIterator OAG_SWIFT_NAME(TreeElementChildIterator);
 
-// The same for values.
+// Lists the attributes oldest first, also those added while it is in use, after it has returned OAGAttributeNil too.
+typedef struct {
+    OAGTreeElement _Nullable element;
+    uint64_t next;
+} OAGTreeElementNodeIterator OAG_SWIFT_NAME(TreeElementNodeIterator);
+
+// Lists the values there were when it was made, the newest first.
 typedef struct {
     OAGTreeElement _Nullable element;
     uintptr_t remaining;
@@ -63,6 +69,15 @@ _Nullable OAGTreeElement OAGTreeElementGetNextChild(OAGTreeElementChildIterator 
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 _Nullable OAGTreeElement OAGTreeElementGetNextChild2(OAGTreeElementChildIterator *iterator) OAG_SWIFT_NAME(OAGTreeElementChildIterator._nextLocal(self:));
+
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+OAGTreeElementNodeIterator OAGTreeElementMakeNodeIterator(OAGTreeElement element) OAG_SWIFT_NAME(getter:OAGTreeElement.nodes(self:));
+
+// OAGAttributeNil at the end.
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+OAGAttribute OAGTreeElementGetNextNode(OAGTreeElementNodeIterator *iterator) OAG_SWIFT_NAME(OAGTreeElementNodeIterator._next(self:));
 
 OAG_EXPORT
 OAG_REFINED_FOR_SWIFT

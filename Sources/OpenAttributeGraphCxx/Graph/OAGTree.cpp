@@ -12,6 +12,8 @@
 #include <unordered_map>
 #include <vector>
 
+std::atomic<size_t> OAGTreeCount{0};
+
 namespace {
 struct Element {
     uintptr_t parent;
@@ -20,8 +22,9 @@ struct Element {
     uint32_t flags;
     // In listing order from the last key down (see child_key).
     std::map<uint64_t, uintptr_t> children;
-    // Oldest first.
+    // Both oldest first.
     std::vector<uintptr_t> values;
+    std::vector<OAGAttribute> nodes;
 };
 
 struct Value {
@@ -89,9 +92,10 @@ void OAGTreeBeginElement(OAGSubgraphRef subgraph, bool mayCreate, OAGAttribute v
         records[subgraph] = ++lastRecord;
         tree = &trees[lastRecord];
         tree->subgraph = subgraph;
+        OAGTreeCount.store(trees.size(), std::memory_order_relaxed);
     }
     const uintptr_t id = ++lastID;
-    elements.emplace(id, Element{tree->current, value, type, flags, {}, {}});
+    elements.emplace(id, Element{tree->current, value, type, flags, {}, {}, {}});
     if (tree->current != 0) elements.at(tree->current).children.emplace(child_key(id), id);
     tree->elements.push_back(id);
     tree->current = id;
@@ -117,6 +121,12 @@ void OAGTreeAddElementValue(OAGSubgraphRef subgraph, OAGAttribute value, OAGType
     elements.at(tree->current).values.push_back(id);
 }
 
+void OAGTreeAddNode(OAGSubgraphRef subgraph, OAGAttribute attribute) {
+    const std::lock_guard<std::mutex> lock(treeLock);
+    const Tree *tree = find_tree_locked(subgraph);
+    if (tree != nullptr) elements.at(tree->current).nodes.push_back(attribute);
+}
+
 OAGTreeElement OAGTreeGetRoot(OAGSubgraphRef subgraph) {
     const std::lock_guard<std::mutex> lock(treeLock);
     const Tree *tree = find_tree_locked(subgraph);
@@ -140,6 +150,7 @@ void OAGTreeForget(uint64_t record) {
     const auto current = records.find(tree->second.subgraph);
     if (current != records.end() && current->second == record) records.erase(current);
     trees.erase(tree);
+    OAGTreeCount.store(trees.size(), std::memory_order_relaxed);
 }
 
 void OAGTreeDetach(OAGSubgraphRef subgraph) {
@@ -185,6 +196,17 @@ OAGTreeElement OAGTreeElementGetNextChild(OAGTreeElementChildIterator *iterator)
 
 OAGTreeElement OAGTreeElementGetNextChild2(OAGTreeElementChildIterator *iterator) {
     return OAGTreeElementGetNextChild(iterator);
+}
+
+OAGTreeElementNodeIterator OAGTreeElementMakeNodeIterator(OAGTreeElement element) {
+    return {element, 0};
+}
+
+OAGAttribute OAGTreeElementGetNextNode(OAGTreeElementNodeIterator *iterator) {
+    const std::lock_guard<std::mutex> lock(treeLock);
+    const Element *element = find_element_locked(iterator->element);
+    if (element == nullptr || iterator->next >= element->nodes.size()) return OAGAttributeNil;
+    return element->nodes[iterator->next++];
 }
 
 OAGTreeElementValueIterator OAGTreeElementMakeValueIterator(OAGTreeElement element) {

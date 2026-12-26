@@ -27,3 +27,10 @@ extension TreeElement {
 
 extension TreeElementChildIterator: @retroactive Sequence, @retroactive IteratorProtocol {}
 extension TreeElementValueIterator: @retroactive Sequence, @retroactive IteratorProtocol {}
+
+extension TreeElementNodeIterator: @retroactive Sequence, @retroactive IteratorProtocol {
+    public mutating func next() -> AnyAttribute? {
+        let node = _next()
+        return node == .nil ? nil : node
+    }
+}

@@ -10,6 +10,17 @@ import Testing
 // have nothing that reads it. Recording cannot be turned off again, so each test runs in a process of its own.
 #if os(Linux) || os(macOS)
 
+private struct Making: Rule {
+    typealias Value = Int
+
+    let made: (Attribute<Int>) -> Void
+
+    var value: Int {
+        made(Attribute(value: 0))
+        return 0
+    }
+}
+
 private func makeRecordedSubgraph() -> (Graph, Subgraph) {
     Subgraph.setShouldRecordTree()
     let graph = Graph()
@@ -244,6 +255,49 @@ struct TreeElementTests {
                 #expect(values[3].value == .nil)
                 #expect(values[3].type == nil)
                 #expect(values[3].flags == 0)
+            }
+            withExtendedLifetime((graph, subgraph)) {}
+        }
+    }
+
+    @Test
+    func nodesAreTheAttributesMadeInTheElementOldestFirst() async {
+        await #expect(processExitsWith: .success) {
+            let (graph, subgraph) = makeRecordedSubgraph()
+            subgraph.apply {
+                let before = Attribute(value: 0)
+                Subgraph.beginTreeElement(value: before, flags: 0)
+                let element = subgraph.treeRoot!
+                let first = Attribute(value: 1)
+                var inner: Attribute<Int>?
+                let rule = Attribute(Making { inner = $0 })
+                _ = rule.value
+                let offset = first.unsafeOffset(at: 0, as: Int.self)
+                let indirect = IndirectAttribute(source: first)
+                var later = element.nodes
+                let soFar = Array(IteratorSequence(AnyIterator { later.next() }))
+                let last = Attribute(value: 2)
+                #expect(later.next() == last.identifier)
+                #expect(later.next() == nil)
+                Subgraph.endTreeElement(value: before)
+                let after = Attribute(value: 3)
+
+                let nodes = [first.identifier, rule.identifier, inner!.identifier, last.identifier]
+                #expect(Array(element.nodes) == nodes)
+                #expect(Array(subgraph.treeRoot!.nodes) == [before.identifier, after.identifier])
+                #expect(soFar == Array(nodes.dropLast()))
+
+                // A destroyed attribute stays listed, in the record of another subgraph too.
+                let other = Subgraph(graph: graph)
+                let gone = other.apply { Attribute(value: 4) }
+                let kept = other.treeRoot!
+                graph.withoutSubgraphInvalidation {
+                    other.invalidate()
+                    let more = other.apply { Attribute(value: 5) }
+                    #expect(Array(kept.nodes) == [gone.identifier, more.identifier])
+                }
+                #expect(Array(kept.nodes).isEmpty)
+                withExtendedLifetime((offset, indirect, other)) {}
             }
             withExtendedLifetime((graph, subgraph)) {}
         }

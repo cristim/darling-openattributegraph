@@ -1605,6 +1605,10 @@ OAGAttribute create_attribute(long index, const void *body, const void *value, O
     // Not for a released one: a running rule would pass on its own subgraph.
     if (released == nullptr) adopt_locked(entry, subgraph);
     const OAGAttribute id = entry->id;
+    // Offset and indirect attributes are not made here, and are not listed in trees.
+    if (OAGTreeHasElements() && entry->subgraph != nullptr) {
+        OAGTreeAddNode(entry->subgraph, id);
+    }
     // Under the lock that registers it, so that no destruction comes between.
     if (cacheKey != nullptr && released == nullptr) {
         entry->cacheKey = *cacheKey;
