@@ -444,6 +444,7 @@ struct UpdateCancellationTests {
         }
     }
 
+    // macOS keeps an invalidated value, so it would run `old` first. Here the value is gone.
     @Test
     func aRuleWithoutAValueRunsBeforeItsOldInputs() {
         scene { _, _, log in

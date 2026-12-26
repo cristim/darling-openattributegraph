@@ -63,7 +63,7 @@ struct DeadlineTests {
         #expect(!passedInRule(of: other))
         __OAGGraphSetDeadline(graph, 1 << 62)
         #expect(passedInRule(of: graph))
-        // The other way round, as the handles are kept in no order.
+        // The other way round: neither the first nor the last handle decides.
         __OAGGraphSetDeadline(shared, 1 << 62)
         #expect(!passedInRule(of: graph))
         __OAGGraphSetDeadline(graph, 1)

@@ -91,7 +91,6 @@ private struct OuterRule: Rule {
     let log: Log
 
     var value: Int {
-        log.runs += 1
         let value = source.value
         // Evaluates a rule that asks about this one.
         _ = log.inner?.value
