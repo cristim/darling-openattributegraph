@@ -35,7 +35,8 @@ _invalidation_callback(nullptr),
 _update_callback(nullptr),
 _needsUpdate(0),
 _deadline(UINT64_MAX),
-_isInvalid(false) {
+_isInvalid(false),
+_isClosing(false) {
     pthread_mutex_lock(&contextsLock);
     if (graph._contexts.empty()) liveGraphs.push_back(&graph);
     graph._contexts.push_back(this);

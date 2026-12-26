@@ -51,6 +51,8 @@ public:
         // In mach time; UINT64_MAX is none.
         std::atomic<uint64_t> _deadline;
         bool _isInvalid;
+        // Set once, when invalidation or release starts.
+        bool _isClosing;
     public:
         static Context &from_cf(OAGGraphRef graph) OAG_NOEXCEPT;
         Context(Graph &graph) OAG_NOEXCEPT;
@@ -118,6 +120,14 @@ public:
         OAG_INLINE OAG_CONSTEXPR
         void setInvalid(bool invalid) OAG_NOEXCEPT {
             _isInvalid = invalid;
+        }
+
+        bool is_closing() const OAG_NOEXCEPT {
+            return _isClosing;
+        }
+
+        void set_closing() OAG_NOEXCEPT {
+            _isClosing = true;
         }
     };
     #if OAG_TARGET_CPU_WASM32
