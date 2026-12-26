@@ -695,6 +695,27 @@ struct SubgraphDestructionTests {
     }
 
     @Test
+    func anOffsetMadeByARuleLivesAsLongAsTheRule() {
+        let live = makeSubgraph()
+        let reader = makeSubgraph()
+        defer { withExtendedLifetime((live, reader)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 3, second: Token())) }
+        var part: Attribute<Int>?
+        let rule = live.apply {
+            Attribute(Reading {
+                part = part ?? whole.unsafeOffset(at: 0, as: Int.self)
+                return part!.value
+            })
+        }
+        #expect(reader.apply { rule.value } == 3)
+        reader.invalidate()
+        // A strong read of a destroyed attribute still gives its last value.
+        #expect(AnyWeakAttribute(part!.identifier).attribute != nil)
+        rule.invalidateValue()
+        #expect(rule.value == 3)
+    }
+
+    @Test
     func aWeakOffsetOfADestroyedSourceIsNil() {
         let live = makeSubgraph()
         defer { withExtendedLifetime(live) {} }
@@ -1127,6 +1148,248 @@ struct SubgraphDestructionTests {
         doomed.invalidate()
         #expect(indirect.value == 41)
         #expect(other.value == 41)
+    }
+
+    // What containers do: a rule makes a child subgraph and builds in it.
+    @Test
+    func whatARuleBuildsInAnAppliedSubgraphGoesWithIt() {
+        let live = makeSubgraph()
+        let child = makeSubgraph()
+        defer { withExtendedLifetime((live, child)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        var made: [AnyWeakAttribute] = []
+        let container = live.apply {
+            Attribute(Reading {
+                child.apply {
+                    made.append(AnyWeakAttribute(whole.unsafeOffset(at: 0, as: Int.self).identifier))
+                    made.append(AnyWeakAttribute(IndirectAttribute(source: whole).identifier))
+                    made.append(AnyWeakAttribute(Attribute(value: 2).identifier))
+                }
+                return 0
+            })
+        }
+        #expect(container.value == 0)
+        #expect(made.map { $0.attribute != nil } == [true, true, true])
+
+        child.invalidate()
+        #expect(made.map { $0.attribute != nil } == [false, false, false])
+    }
+
+    @Test
+    func whatADoomedRuleBuildsInALiveSubgraphSurvivesIt() {
+        let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
+        let doomed = makeSubgraph()
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        var made: [AnyWeakAttribute] = []
+        let rule = doomed.apply {
+            Attribute(Reading {
+                live.apply {
+                    made.append(AnyWeakAttribute(whole.unsafeOffset(at: 0, as: Int.self).identifier))
+                    made.append(AnyWeakAttribute(IndirectAttribute(source: whole).identifier))
+                    made.append(AnyWeakAttribute(Attribute(value: 2).identifier))
+                }
+                return 0
+            })
+        }
+        #expect(rule.value == 0)
+
+        doomed.invalidate()
+        #expect(made.map { $0.attribute != nil } == [true, true, true])
+    }
+
+    // A shared frame of a matched geometry effect: the first view makes it, in the scope's subgraph, for all of them.
+    @Test(arguments: [true, false])
+    func whatARuleBuildsInTheAppliedCurrentSubgraphSurvivesTheRule(nested: Bool) {
+        let scope = makeSubgraph()
+        let other = makeSubgraph()
+        defer { withExtendedLifetime(other) {} }
+        let child = makeSubgraph()
+        var frame: Attribute<Int>?
+        let rule = child.apply {
+            Attribute(Reading {
+                if nested {
+                    other.apply { scope.apply { frame = Attribute(value: 3) } }
+                } else {
+                    scope.apply { frame = Attribute(value: 3) }
+                }
+                return 0
+            })
+        }
+        #expect(scope.apply { rule.value } == 0)
+
+        child.invalidate()
+        #expect(AnyWeakAttribute(frame!.identifier).attribute != nil)
+        #expect(frame!.value == 3)
+        scope.invalidate()
+        #expect(AnyWeakAttribute(frame!.identifier).attribute == nil)
+    }
+
+    @Test
+    func anApplyLeavesTheRuleTheOwnerOfWhatFollows() {
+        let live = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
+        let doomed = makeSubgraph()
+        var cached: Attribute<Int>?
+        let rule = doomed.apply {
+            Attribute(Reading {
+                live.apply {}
+                cached = Attribute(value: 3)
+                return 0
+            })
+        }
+        #expect(live.apply { rule.value } == 0)
+
+        doomed.invalidate()
+        #expect(AnyWeakAttribute(cached!.identifier).attribute == nil)
+    }
+
+    @Test
+    func aSurvivorOfADeallocatedSubgraphReportsItsOwner() {
+        let owner = makeSubgraph()
+        var cached: Attribute<Int>?
+        do {
+            let reader = makeSubgraph()
+            defer { withExtendedLifetime(reader) {} }
+            let rule = owner.apply {
+                Attribute(Reading {
+                    cached = Attribute(value: 3)
+                    return 0
+                })
+            }
+            #expect(reader.apply { rule.value } == 0)
+            #expect(cached!.subgraph === reader)
+        }
+        #expect(AnyWeakAttribute(cached!.identifier).attribute != nil)
+        #expect(cached!.value == 3)
+        #expect(cached!.subgraph === owner)
+    }
+
+    @Test
+    func whatARuleCachesLivesAsLongAsTheRule() {
+        let live = makeSubgraph()
+        let reader = makeSubgraph()
+        defer { withExtendedLifetime(live) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 3, second: Token())) }
+        var value: Attribute<Int>?
+        var inner: Attribute<Int>?
+        var part: Attribute<Int>?
+        let rule = live.apply {
+            Attribute(Reading {
+                value = Attribute(value: 4)
+                inner = Attribute(Reading {
+                    part = whole.unsafeOffset(at: 0, as: Int.self)
+                    return 5
+                })
+                return 0
+            })
+        }
+        #expect(reader.apply { rule.value } == 0)
+        #expect(reader.apply { inner!.value } == 5)
+
+        reader.invalidate()
+        let cached = [value!.identifier, inner!.identifier, part!.identifier]
+        #expect(cached.map { AnyWeakAttribute($0).attribute != nil } == [true, true, true])
+        #expect(value!.value == 4)
+        #expect(inner!.value == 5)
+        #expect(part!.value == 3)
+    }
+
+    // The nested evaluation must not leave the applied subgraph taken for the one the outer rule started in.
+    @Test
+    func aRuleReadInAnAppliedSubgraphLeavesItTheOwnerOfWhatFollows() {
+        let live = makeSubgraph()
+        let child = makeSubgraph()
+        defer { withExtendedLifetime((live, child)) {} }
+        let constant = live.apply { Attribute(Reading { 1 }) }
+        var made: Attribute<Int>?
+        let rule = live.apply {
+            Attribute(Reading {
+                child.apply {
+                    _ = constant.value
+                    made = Attribute(value: 2)
+                }
+                return 0
+            })
+        }
+        #expect(child.apply { rule.value } == 0)
+
+        child.invalidate()
+        #expect(AnyWeakAttribute(made!.identifier).attribute == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func ownershipFollowsTheRuleRunThroughAHandler(onAnotherThread: Bool) {
+        let live = makeSubgraph()
+        let other = makeSubgraph()
+        let child = makeSubgraph()
+        defer { withExtendedLifetime((live, other, child)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        var cached: Attribute<Int>?
+        var built: AnyWeakAttribute?
+        let rule = live.apply {
+            Attribute(Reading {
+                cached = whole.unsafeOffset(at: 0, as: Int.self)
+                built = child.apply { AnyWeakAttribute(Attribute(value: 2).identifier) }
+                return 0
+            })
+        }
+        graph.withMainThreadHandler({ run in
+            guard onAnotherThread else {
+                // The handler's own apply is not one of the rule.
+                other.apply { run() }
+                return
+            }
+            runOnAnotherThread(run)
+        }) {
+            #expect(rule.value == 0)
+        }
+        other.invalidate()
+        child.invalidate()
+        #expect(AnyWeakAttribute(cached!.identifier).attribute != nil)
+        #expect(cached!.value == 1)
+        #expect(built!.attribute == nil)
+    }
+
+    // A handler may hop to a thread that is partway through another rule, which has to keep its owner afterwards.
+    @Test
+    func aRuleThatRunsAnotherRulesBodyKeepsItsOwner() {
+        let live = makeSubgraph()
+        let reader = makeSubgraph()
+        defer { withExtendedLifetime((live, reader)) {} }
+        let whole = live.apply { Attribute(value: Pair(first: 1, second: Token())) }
+        let handled = live.apply { Attribute(Reading { 2 }) }
+        let posted = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        var job: (() -> Void)?
+        var part: Attribute<Int>?
+        let host = live.apply {
+            Attribute(Reading {
+                posted.wait()
+                job!()
+                job = nil
+                done.signal()
+                part = whole.unsafeOffset(at: 0, as: Int.self)
+                return 0
+            })
+        }
+        Thread {
+            _ = reader.apply { host.value }
+            finished.signal()
+        }.start()
+        graph.withMainThreadHandler({ run in
+            withoutActuallyEscaping(run) { run in
+                job = run
+                posted.signal()
+                done.wait()
+            }
+        }) {
+            #expect(handled.value == 2)
+        }
+        finished.wait()
+        reader.invalidate()
+        #expect(AnyWeakAttribute(part!.identifier).attribute != nil)
     }
 
     @Test
