@@ -2436,7 +2436,7 @@ OAG::FrameSnapshot OAG::snapshot_frame(OAGAttribute rule) {
     pthread_mutex_lock(&attributeLock);
     // It is running, so the use of its evaluation keeps it.
     const auto *entry = findAttribute(rule);
-    FrameSnapshot frame{rule, entry->bodyType, entry->type, {}};
+    FrameSnapshot frame{rule, entry->data != nullptr ? entry->data->id : 0, entry->bodyType, entry->type, {}};
     // While its inputs are brought up to date, its latest run is still the one before.
     const uint64_t lastUpdate = entry->updating ? entry->previousUpdate : entry->update;
     for (const auto &[input, observer] : inputs_locked(entry, nullptr, 0)) {
@@ -2446,7 +2446,9 @@ OAG::FrameSnapshot OAG::snapshot_frame(OAGAttribute rule) {
         if (!observer->explicitInput && observer->known.update < lastUpdate) continue;
         const uint64_t seen = entry->updating && observer->known.update == entry->update
             ? observer->known.previousGeneration : observer->known.generation;
-        frame.inputs.push_back({observer->readAs, input->bodyType, input->type, seen != input->generation});
+        const auto [node, offset] = find_source_locked(observer->readAs);
+        frame.inputs.push_back(
+            {observer->readAs, node, offset, input->bodyType, input->type, seen != input->generation});
     }
     pthread_mutex_unlock(&attributeLock);
     std::sort(frame.inputs.begin(), frame.inputs.end(),

@@ -6,6 +6,7 @@
 #include <OpenAttributeGraph/OAGGraph.h>
 #include <OpenAttributeGraphCxx/Graph/Graph.hpp>
 #include <OpenAttributeGraphCxx/Misc/assert.hpp>
+#include "../Attribute/AttributeSnapshot.hpp"
 
 #if OAG_OBJC_FOUNDATION
 
@@ -14,7 +15,49 @@
 const CFStringRef OAGDescriptionFormat = CFSTR("format");
 const CFStringRef OAGDescriptionIncludeValues = CFSTR("include-values");
 
+// Graph.swift: the metatype as a retained object.
+extern "C" const void *OAGSwiftCopyTypeObject(const void *type);
+
+namespace {
+::id _Nullable type_object(const OAG::swift::metadata * _Nullable type) {
+    return type != nullptr ? CFBridgingRelease(OAGSwiftCopyTypeObject(type)) : nil;
+}
+
+// "stack/frame": nil outside an update, and empty without a frame at "frame_index".
+NSDictionary * _Nullable frame_description(const OAG::Graph * _Nullable graph, NSDictionary *options) {
+    const auto rules = OAG::Graph::running_rules();
+    if (rules.empty()) return nil;
+    NSNumber *number = options[@"frame_index"];
+    if (number == nil || number.integerValue < 0 || number.unsignedIntegerValue >= rules.size()) return @{};
+    const auto frame = OAG::snapshot_frame(rules[number.unsignedIntegerValue]);
+    if (graph != nullptr && graph->id != frame.graph) OAG::precondition_failure("frame of another graph");
+
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    result[@"index"] = @(number.longLongValue);
+    result[@"node-id"] = @(static_cast<long long>(frame.id));
+    result[@"self-type"] = type_object(frame.bodyType);
+    result[@"value-type"] = type_object(frame.valueType);
+    NSMutableArray *inputs = [NSMutableArray array];
+    for (const auto &input : frame.inputs) {
+        NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+        entry[@"id"] = @(static_cast<long long>(input.id));
+        entry[@"node"] = @(static_cast<long long>(input.node));
+        if (input.id != input.node) entry[@"offset"] = @(static_cast<long long>(input.offset));
+        entry[@"self-type"] = type_object(input.bodyType);
+        entry[@"value-type"] = type_object(input.valueType);
+        if (input.changed) entry[@"changed"] = @YES;
+        [inputs addObject:entry];
+    }
+    if (inputs.count != 0) result[@"inputs"] = inputs;
+    return result;
+}
+}
+
 CFTypeRef OAG::Graph::description(const Graph * _Nullable graph, NSDictionary* dic) {
+    if ([dic[(__bridge NSString *)OAGDescriptionFormat] isEqual:@"stack/frame"]) {
+        NSDictionary *frame = frame_description(graph, dic);
+        return frame != nil ? CFAutorelease(CFBridgingRetain(frame)) : NULL;
+    }
     // TODO
     // For "format": "graph/dict" - NSMutableDictionray
     // For "format": "graph/dot" - NSMutableString

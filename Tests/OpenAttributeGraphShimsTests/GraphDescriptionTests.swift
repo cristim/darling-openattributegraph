@@ -67,6 +67,61 @@ private func standardOutput(_ body: () -> Void) -> String {
     return String(decoding: bytes, as: UTF8.self)
 }
 
+#if canImport(Darwin)
+private protocol FrameMarker {}
+
+/// Reads `first`, then `second`, and calls `body` before and after.
+private struct FrameRule: StatefulRule, FrameMarker {
+    typealias Value = Int
+
+    let first: Attribute<Int>
+    let second: Attribute<Int>
+    let body: () -> Void
+
+    mutating func updateValue() {
+        body()
+        let sum = first.value + second.value
+        body()
+        value = sum
+    }
+}
+
+private struct FramePair {
+    var first: Int
+    var second: Int
+}
+
+private struct FrameThroughOthers: Rule {
+    let offset: Attribute<Int>
+    let indirect: IndirectAttribute<Int>
+    let body: () -> Void
+
+    var value: Int {
+        let sum = offset.value + indirect.wrappedValue
+        body()
+        return sum
+    }
+}
+
+private func frame(_ index: Int?, graph: Graph? = nil) -> NSDictionary? {
+    var options: [String: Any] = ["format": "stack/frame"]
+    if let index { options["frame_index"] = index }
+    return Graph.description(graph, options: options as NSDictionary) as? NSDictionary
+}
+
+private func keys(_ dictionary: NSDictionary?) -> Set<String> {
+    Set(dictionary?.allKeys as? [String] ?? [])
+}
+
+private func number(_ dictionary: NSDictionary?, _ key: String) -> Int? {
+    (dictionary?[key] as? NSNumber)?.intValue
+}
+
+private func inputs(_ dictionary: NSDictionary?) -> [NSDictionary] {
+    dictionary?["inputs"] as? [NSDictionary] ?? []
+}
+#endif
+
 @MainActor
 @Suite(.enabled(if: attributeGraphVendor == .oag))
 struct GraphDescriptionTests {
@@ -165,4 +220,104 @@ struct GraphDescriptionTests {
             #expect(text.hasSuffix("  --\n  #1: \(line(outer.identifier, "StackOuter -> Int"))\n"))
         }
     }
+
+    #if canImport(Darwin)
+    @Test
+    func stackFrameDescribesTheRuleAndItsInputs() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        subgraph.apply {
+            var frames: [NSDictionary?] = []
+            let first = Attribute(value: 1)
+            let second = Attribute(value: 2)
+            let rule = Attribute(FrameRule(first: first, second: second) { frames.append(frame(0, graph: graph)) })
+            #expect(rule.value == 3)
+            first.value = 5
+            #expect(rule.value == 7)
+            guard frames.count == 4 else {
+                Issue.record("\(frames.count) frames")
+                return
+            }
+
+            #expect(keys(frames[0]) == ["index", "node-id", "self-type", "value-type"])
+            #expect(number(frames[0], "index") == 0)
+            #expect(number(frames[0], "node-id") == Int(rule.identifier.rawValue))
+            let selfType = frames[0]?["self-type"]
+            #expect(selfType as? Any.Type == FrameRule.self)
+            #expect(selfType is FrameMarker.Type)
+            #expect(frames[0]?["value-type"] as? Any.Type == Int.self)
+
+            let read = inputs(frames[3])
+            #expect(read.map { number($0, "id") } ==
+                [Int(first.identifier.rawValue), Int(second.identifier.rawValue)])
+            #expect(read.map { number($0, "node") } == read.map { number($0, "id") })
+            #expect(read.map { $0["changed"] as? Bool } == [true, nil])
+            #expect(keys(read.last) == ["id", "node", "self-type", "value-type"])
+            #expect(read.first?["self-type"] as? Any.Type == External<Int>.self)
+            #expect(read.first?["value-type"] as? Any.Type == Int.self)
+        }
+    }
+
+    @Test
+    func stackFrameNamesTheSourceOfOffsetAndIndirectInputs() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        subgraph.apply {
+            var description: NSDictionary?
+            let pair = Attribute(value: FramePair(first: 1, second: 2))
+            let offset = pair[keyPath: \FramePair.second]
+            let source = Attribute(value: 3)
+            let indirect = IndirectAttribute(source: source)
+            let rule = Attribute(FrameThroughOthers(offset: offset, indirect: indirect) { description = frame(0) })
+            #expect(rule.value == 5)
+            let read = inputs(description)
+            #expect(read.map { number($0, "id") } ==
+                [Int(offset.identifier.rawValue), Int(indirect.identifier.rawValue)])
+            #expect(read.map { number($0, "node") } ==
+                [Int(pair.identifier.rawValue), Int(source.identifier.rawValue)])
+            #expect(read.map { number($0, "offset") } == [MemoryLayout<Int>.stride, 0])
+            withExtendedLifetime(indirect) {}
+        }
+    }
+
+    @Test
+    func stackFrameIsNilOutsideAnUpdateAndEmptyWithoutAFrame() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        subgraph.apply {
+            #expect(frame(0) == nil)
+            var empty: [NSDictionary?] = []
+            var hidden: NSDictionary?
+            var outer: NSDictionary?
+            let input = Attribute(value: 1)
+            let inner = Attribute(StackStep(source: input) {
+                empty = [frame(nil), frame(-1), frame(2)]
+                outer = frame(1)
+                hidden = Graph.withoutUpdate { frame(0) }
+            })
+            let rule = Attribute(StackOuter(inner: inner))
+            #expect(rule.value == 1)
+            #expect(empty.map { $0?.count } == [0, 0, 0])
+            #expect(number(hidden, "node-id") == Int(inner.identifier.rawValue))
+            #expect(number(outer, "index") == 1)
+            #expect(number(outer, "node-id") == Int(rule.identifier.rawValue))
+            input.value = 2
+            #expect(rule.value == 2)
+            #expect(number(outer, "node-id") == Int(rule.identifier.rawValue))
+            #expect(inputs(outer).map { number($0, "id") } == [Int(inner.identifier.rawValue)])
+            #expect(keys(inputs(outer).first) == ["id", "node", "self-type", "value-type"])
+        }
+    }
+
+    @Test
+    func stackFrameOfAnotherGraphAborts() async {
+        await #expect(processExitsWith: .failure) {
+            let graph = Graph()
+            Subgraph(graph: graph).apply {
+                let rule = Attribute(StackStep(source: Attribute(value: 1)) { _ = frame(0, graph: Graph()) })
+                _ = rule.value
+            }
+        }
+    }
+    #endif
 }
