@@ -31,6 +31,26 @@ private func flags(_ elements: some Sequence<TreeElement>) -> [UInt32] {
     elements.map(\.flags)
 }
 
+// What the children of the element were begun with or are owned by.
+private func owners(_ element: TreeElement) -> [AnyAttribute?] {
+    element.children.map(\.value)
+}
+
+// An element with a child of its own and two nodes, in a subgraph.
+private func makeOwner(_ graph: Graph, _ subgraph: Subgraph) -> (TreeElement, Attribute<Int>, Attribute<Int>) {
+    subgraph.apply {
+        let value = Attribute(value: 0)
+        Subgraph.beginTreeElement(value: value, flags: 0)
+        let element = subgraph.treeRoot!
+        let first = Attribute(value: 1)
+        let second = Attribute(value: 2)
+        Subgraph.beginTreeElement(value: value, flags: 1)
+        Subgraph.endTreeElement(value: value)
+        Subgraph.endTreeElement(value: value)
+        return (element, first, second)
+    }
+}
+
 @Suite(.enabled(if: attributeGraphVendor == .oag))
 struct TreeElementTests {
     @Test
@@ -300,6 +320,120 @@ struct TreeElementTests {
                 withExtendedLifetime((offset, indirect, other)) {}
             }
             withExtendedLifetime((graph, subgraph)) {}
+        }
+    }
+
+    @Test
+    func ownedSubgraphsFollowTheOwnChildrenNewestFirst() async {
+        await #expect(processExitsWith: .success) {
+            let (graph, subgraph) = makeRecordedSubgraph()
+            let older = Subgraph(graph: graph)
+            let newer = Subgraph(graph: graph)
+            let (element, first, second) = makeOwner(graph, subgraph)
+            let own = element.children.first { _ in true }!.value
+            let before = element.children
+            var ended = element.children
+            #expect(ended.next()?.value == own)
+            #expect(ended.next() == nil)
+            newer.setTreeOwner(first.identifier)
+            older.setTreeOwner(second.identifier)
+
+            #expect(owners(element) == [own, first.identifier, second.identifier])
+            #expect(Array(element.localChildren).map(\.value) == owners(element))
+            #expect(newer.treeRoot?.value == first.identifier)
+            #expect(newer.treeRoot?.parent == nil)
+            #expect(Array(before).map(\.value) == owners(element))
+            #expect(ended.next() == nil)
+
+            // A subgraph owned by a node of an owned one.
+            let deeper = Subgraph(graph: graph)
+            let node = newer.apply { Attribute(value: 3) }
+            deeper.setTreeOwner(node.identifier)
+            #expect(owners(element.children.first { $0.value == first.identifier }!) == [node.identifier])
+
+            // Not listed while something is open in it, and its owner cannot be set then.
+            newer.apply { Subgraph.beginTreeElement(value: first, flags: 2) }
+            #expect(owners(element) == [own, second.identifier])
+            newer.setTreeOwner(second.identifier)
+            #expect(newer.treeRoot?.value == first.identifier)
+            newer.apply { Subgraph.endTreeElement(value: first) }
+            #expect(newer.treeRoot?.value == first.identifier)
+            #expect(owners(element) == [own, first.identifier, second.identifier])
+
+            // Another owner replaces the one before, and nil takes it off the list.
+            newer.setTreeOwner(second.identifier)
+            #expect(owners(element) == [own, second.identifier, second.identifier])
+            newer.setTreeOwner(.nil)
+            #expect(owners(element) == [own, second.identifier])
+            #expect(newer.treeRoot?.value == nil)
+            withExtendedLifetime((graph, subgraph, older, newer)) {}
+        }
+    }
+
+    @Test
+    func theOwnerDecidesWhereASubgraphIsListed() async {
+        await #expect(processExitsWith: .success) {
+            // Made before recording: its first element is the first one begun in it.
+            unsetenv("OAG_TREE")
+            let graph = Graph()
+            let late = Subgraph(graph: graph)
+            Subgraph.setShouldRecordTree()
+            let subgraph = Subgraph(graph: graph)
+            let other = Graph()
+            let foreign = Subgraph(graph: other)
+            let (element, first, second) = makeOwner(graph, subgraph)
+            let own = element.children.first { _ in true }!.value
+
+            foreign.setTreeOwner(first.identifier)
+            #expect(foreign.treeRoot?.value == first.identifier)
+            #expect(owners(element) == [own])
+
+            late.apply { Subgraph.beginTreeElement(value: second, flags: 0) }
+            #expect(owners(element) == [own, second.identifier])
+            late.invalidate()
+            #expect(owners(element) == [own])
+
+            let offset = subgraph.apply { first.unsafeOffset(at: 0, as: Int.self) }
+            let made = Subgraph(graph: graph, attribute: offset.identifier)
+            #expect(owners(element) == [own, offset.identifier])
+            let indirect = subgraph.apply { IndirectAttribute(source: offset).identifier }
+            // GUESS: through more than one step.
+            made.setTreeOwner(indirect)
+            #expect(owners(element) == [own, indirect])
+
+            // The node of a subgraph that is gone lists nothing.
+            let gone = Subgraph(graph: graph)
+            let stale = gone.apply { Attribute(value: 4) }
+            gone.invalidate()
+            // GUESS: an owner whose subgraph is gone.
+            made.setTreeOwner(stale.identifier)
+            #expect(made.treeRoot?.value == stale.identifier)
+            #expect(owners(element) == [own])
+
+            // Invalidated in a deferral, it leaves at once and cannot come back, while its own tree stays.
+            let doomed = Subgraph(graph: graph)
+            doomed.setTreeOwner(first.identifier)
+            #expect(owners(element) == [own, first.identifier])
+            graph.withoutSubgraphInvalidation {
+                doomed.invalidate()
+                #expect(owners(element) == [own])
+                // GUESS: it takes the value and stays off the list.
+                doomed.setTreeOwner(second.identifier)
+                #expect(doomed.treeRoot?.value == second.identifier)
+                #expect(owners(element) == [own])
+            }
+
+            // A subgraph may be owned by an attribute of its own.
+            let node = made.apply { Attribute(value: 3) }
+            made.setTreeOwner(node.identifier)
+            #expect(owners(made.treeRoot!) == [node.identifier])
+
+            made.setTreeOwner(first.identifier)
+            let root = made.treeRoot!
+            subgraph.invalidate()
+            #expect(owners(element).isEmpty)
+            #expect(root.value == first.identifier)
+            withExtendedLifetime((graph, other, late, subgraph, foreign, made)) {}
         }
     }
 }

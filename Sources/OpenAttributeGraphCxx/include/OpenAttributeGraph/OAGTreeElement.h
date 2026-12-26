@@ -18,7 +18,8 @@ OAG_IMPLICIT_BRIDGING_ENABLED
 typedef const struct OAGTreeElementStorage * OAGTreeElement OAG_SWIFT_STRUCT OAG_SWIFT_NAME(TreeElement);
 typedef const struct OAGTreeValueStorage * OAGTreeValue OAG_SWIFT_STRUCT OAG_SWIFT_NAME(TreeValue);
 
-// Lists the children there were when it was made, the newest first.
+// Own children there were when it was made, newest first, then first elements of subgraphs of the graph owned by one of
+// its attributes and with nothing open, newest subgraph first, those attached since too. They have no parent.
 typedef struct {
     OAGTreeElement _Nullable element;
     uint64_t last;

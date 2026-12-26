@@ -151,6 +151,12 @@ OAG_EXPORT
 OAG_REFINED_FOR_SWIFT
 void OAGSubgraphEndTreeElement(OAGAttribute attribute);
 
+// Sets the attribute of the current element of the subgraph, which OAGSubgraphCreate2 does with its own.
+// OAGAttributeNil clears it. Nothing happens while an element is open, where Apple's framework crashes.
+OAG_EXPORT
+OAG_REFINED_FOR_SWIFT
+void OAGSubgraphSetTreeOwner(OAGSubgraphRef cf_subgraph, OAGAttribute owner) OAG_SWIFT_NAME(OAGSubgraphRef.setTreeOwner(self:_:));
+
 // The current element of the subgraph, so one that is begun and not ended yet. Null without one, and once the
 // subgraph is destroyed.
 OAG_EXPORT

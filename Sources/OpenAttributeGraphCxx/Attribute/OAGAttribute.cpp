@@ -1085,6 +1085,15 @@ void destroy_values(const void *values) {
 }
 }
 
+// The end of the chain of offset and indirect attributes that `attribute` reads through now.
+OAGAttribute OAGAttributesSource(OAGAttribute attribute) {
+    pthread_mutex_lock(&attributeLock);
+    // GUESS: the source at this call, not the one when the children are listed.
+    const OAGAttribute source = find_source_locked(attribute).first;
+    pthread_mutex_unlock(&attributeLock);
+    return source;
+}
+
 // For a subgraph of the graph that was invalidated, inside a use that holds the graph.
 void OAGAttributesForgetTree(OAG::Graph *graph, uint64_t record) {
     pthread_mutex_lock(&attributeLock);
