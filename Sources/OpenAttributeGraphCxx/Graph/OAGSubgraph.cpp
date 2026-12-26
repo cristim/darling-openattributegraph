@@ -132,6 +132,7 @@ void invalidate_subtrees(Roots roots_locked) {
     const OAG::AttributeUse use;
     std::vector<OAGSubgraphRef> doomed;
     std::vector<OAGObserverID> due;
+    std::vector<OAG::Graph *> used;
     pthread_mutex_lock(&linksLock);
     std::vector<OAGSubgraphRef> pending = roots_locked();
     while (!pending.empty()) {
@@ -141,6 +142,7 @@ void invalidate_subtrees(Roots roots_locked) {
         if (it == links.end() || it->second.invalid) continue;
         it->second.invalid = true;
         if (it->second.graph != nullptr) --it->second.graph->subgraphs;
+        used.push_back(it->second.graph);
         doomed.push_back(subgraph);
         for (OAGSubgraphRef child : it->second.children) pending.push_back(child);
     }
@@ -153,12 +155,20 @@ void invalidate_subtrees(Roots roots_locked) {
         due.insert(due.end(), ids.begin(), ids.end());
     }
     pthread_mutex_unlock(&linksLock);
+    for (OAG::Graph *graph : used) OAGAttributesUseGraph(graph);
     OAGAttributesInvalidateSubgraphs(doomed);
     for (OAGSubgraphRef subgraph : doomed) {
         if (subgraph->subgraph != nullptr) subgraph->subgraph->setInvalid(true);
     }
     // By identifier: an observer may remove others, or release a subgraph of the list.
     for (OAGObserverID observerID : due) end_observer(observerID, true);
+}
+
+// An apply or update uses the graph of its subgraph, also when it lists nothing.
+void use_graph_of(OAGSubgraphRef subgraph) {
+    OAG::Graph *graph;
+    OAGSubgraphFindGraph(subgraph, &graph);
+    OAGAttributesUseGraph(graph);
 }
 
 void invalidate_subtree(OAGSubgraphRef root) {
@@ -441,6 +451,7 @@ void OAGSubgraphApply(OAGSubgraphRef cf_subgraph,
     pthread_mutex_unlock(&linksLock);
     OAG::ClosureFunction<void, OAGAttribute> body(function, context);
     const OAG::AttributeUse use;
+    use_graph_of(cf_subgraph);
     for (OAGAttribute attribute : OAGAttributesOfSubgraphs(tree, flags, false)) {
         body(attribute);
     }
@@ -454,6 +465,7 @@ void OAGSubgraphUpdate(OAGSubgraphRef cf_subgraph, OAGAttributeFlags flags) {
     // since they were created or since an input changed. Nothing reads them (SwiftUI's transactional attributes run
     // their effects when they are evaluated), and evaluating them may create more of them, so repeat until none is left.
     const OAG::AttributeUse use;
+    use_graph_of(cf_subgraph);
     // All its evaluations belong to one transaction, which there is none of if nothing is dirty.
     std::optional<OAG::Graph::UpdateScope> transaction;
     for (int pass = 0; pass < 64; ++pass) {

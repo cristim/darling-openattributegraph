@@ -123,9 +123,12 @@ func OAGSwiftUpdateRule(_ index: Int, _ body: UnsafeMutableRawPointer, _ attribu
         return
     }
     // The handler decides where the closure runs, possibly on another thread. The closure must see the same
-    // graph update and the same updating attribute as the rule would have seen here.
+    // graph update and the same updating attribute as the rule would have seen here, and what it uses there stays
+    // until the rule of this thread ends.
     let update = Graph.clearUpdate()
+    let uses = OAGGraphCurrentThreadUses()
     handler.run {
+        let outerUses = OAGGraphExchangeThreadUses(uses)
         let outerUpdate = Graph.clearUpdate()
         Graph.setUpdate(update)
         var subgraph = Subgraph.current.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) }
@@ -133,6 +136,7 @@ func OAGSwiftUpdateRule(_ index: Int, _ body: UnsafeMutableRawPointer, _ attribu
         defer {
             _ = OAGGraphExchangeUpdatingAttribute(outerAttribute, &subgraph)
             Graph.setUpdate(outerUpdate)
+            _ = OAGGraphExchangeThreadUses(outerUses)
         }
         rule.update(body, attribute)
     }
@@ -189,6 +193,12 @@ private func OAGGraphExchangeUpdatingAttribute(
     _ attribute: AnyAttribute,
     _ subgraph: inout UnsafeRawPointer?
 ) -> AnyAttribute
+
+@_silgen_name("OAGGraphCurrentThreadUses")
+private func OAGGraphCurrentThreadUses() -> UnsafeMutableRawPointer
+
+@_silgen_name("OAGGraphExchangeThreadUses")
+private func OAGGraphExchangeThreadUses(_ uses: UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
 
 @_silgen_name("OAGGraphSetInvalidationCallback")
 private func OAGGraphSetInvalidationCallback(

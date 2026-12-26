@@ -22,6 +22,17 @@ OAG_ASSUME_NONNULL_BEGIN
 #endif /* OAG_OBJC_FOUNDATION */
 
 namespace OAG {
+// The invalidated attributes of one graph that wait to be destroyed. Guarded by the attribute lock. Graphs are never
+// freed, so a use may hold it after the graph is released.
+struct DestructionQueue {
+    // Threads that have used the graph in a use that has not ended yet.
+    uint32_t holds = 0;
+    bool pending = false;
+    // One thread is destroying, or has passed it to a main thread handler.
+    bool destroying = false;
+    bool handingOver = false;
+};
+
 class Graph final {
 public:
     class Context final {
@@ -142,6 +153,7 @@ public:
     bool deferringSubgraphInvalidation = false;
     // The number of the latest such deferral.
     uint64_t deferrals = 0;
+    DestructionQueue destruction;
 
     bool has_contexts() const OAG_NOEXCEPT;
 

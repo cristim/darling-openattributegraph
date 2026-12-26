@@ -106,7 +106,6 @@ void OAG::Graph::deliver_needs_update(OAGAttribute keep) OAG_NOEXCEPT {
         due.emplace_back(context->_id, context->_update_callback);
     }
     pthread_mutex_unlock(&contextsLock);
-    // Only now is it a use: one delays the destructions of other threads too.
     OAGAttributesBeginUse();
     // What they read is no input of the rule whose read of another graph may have started this transaction.
     const void *subgraph = nullptr;

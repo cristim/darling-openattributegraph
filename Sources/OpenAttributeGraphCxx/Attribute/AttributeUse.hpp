@@ -9,15 +9,20 @@
 
 // Implemented with the attributes (OAGAttribute.cpp).
 //
-// Attributes of invalidated subgraphs are destroyed only while nothing is in use: running rules and callbacks hold
-// pointers into bodies and values. Ending the last use destroys them, unless `keep` is one of them: its value is
-// about to be handed to the caller, so they wait for the end of a later use.
+// Running rules and callbacks hold pointers into bodies and values. A use of a thread therefore holds each graph the
+// thread uses until its outermost use ends, and attributes of invalidated subgraphs are destroyed while no thread holds
+// their graph, on a thread that held it. Ending the outermost use destroys them, unless `keep` is one of them: its
+// value is about to be handed to the caller, so they wait for the end of a later use.
 void OAGAttributesBeginUse();
 void OAGAttributesEndUse(OAGAttribute keep);
 
 namespace OAG {
 class Graph;
 }
+
+// For what uses a graph also when it reaches none of its attributes: applying, updating or invalidating a subgraph.
+// Holds the graph until the outermost use of this thread ends. A null graph is ignored.
+void OAGAttributesUseGraph(OAG::Graph *graph);
 
 // Deferral is a flag of the graph, not a use: it delays the destruction of that graph's attributes only. Begin returns
 // whether it was already deferring; end destroys what waited.
