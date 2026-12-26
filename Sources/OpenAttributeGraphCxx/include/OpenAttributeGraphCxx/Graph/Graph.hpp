@@ -138,6 +138,10 @@ public:
     std::atomic<uint64_t> mainThreadUpdates{0};
     // True while a context of this graph needs an update.
     std::atomic<bool> needsUpdate{false};
+    // Only used by the attributes, under their lock.
+    bool deferringSubgraphInvalidation = false;
+
+    bool has_contexts() const OAG_NOEXCEPT;
 
     #if OAG_OBJC_FOUNDATION
     static CFTypeRef description(const Graph * _Nullable graph, NSDictionary* dic);

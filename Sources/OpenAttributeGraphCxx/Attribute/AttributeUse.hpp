@@ -16,6 +16,15 @@ void OAGAttributesBeginUse();
 void OAGAttributesEndUse(OAGAttribute keep);
 
 namespace OAG {
+class Graph;
+}
+
+// Deferral is a flag of the graph, not a use: it delays the destruction of that graph's attributes only. Begin returns
+// whether it was already deferring; end destroys what waited.
+bool OAGAttributesBeginDeferral(OAG::Graph &graph);
+void OAGAttributesEndDeferral(OAG::Graph &graph);
+
+namespace OAG {
 struct AttributeUse {
     AttributeUse() { OAGAttributesBeginUse(); }
     ~AttributeUse() { OAGAttributesEndUse(OAGAttributeNil); }
