@@ -106,10 +106,10 @@ private func rule(_ label: String, _ body: @escaping (Step, Int) -> Void) -> Att
 
 // Attribute.init(_:initialValue:), exported but not in the interface the tests compile against.
 @_silgen_name("$s14AttributeGraph0A0V_12initialValueACyxGqd___xtc0D0Qyd__RszAA4RuleRd__lufC")
-private func seededRule<R: Rule>(_ rule: __owned R, _ initialValue: __owned R.Value) -> Attribute<R.Value>
+private func seededRule<V, R: Rule>(_ rule: __owned R, _ initialValue: __owned V) -> Attribute<V> where R.Value == V
 
 @_silgen_name("$s14AttributeGraph0A0V_12initialValueACyxGqd___xtc0D0Qyd__RszAA12StatefulRuleRd__lufC")
-private func seededStatefulRule<R: StatefulRule>(_ rule: __owned R, _ initialValue: __owned R.Value) -> Attribute<R.Value>
+private func seededStatefulRule<V, R: StatefulRule>(_ rule: __owned R, _ initialValue: __owned V) -> Attribute<V> where R.Value == V
 
 private struct Seeded: Rule {
     let source: Attribute<Int>
@@ -272,6 +272,38 @@ private func setting(
     }
 }
 
+private func setRead(
+    _ question: String,
+    reader: Bool = false,
+    selfReads: Bool = false,
+    staleReader: Bool = false,
+    _ set: @escaping (Attribute<Int>) -> Void
+) {
+    scene { _, _ in
+        let input = Attribute(value: 1)
+        let other = Attribute(value: 0)
+        let target = Attribute(value: 10)
+        let r = rule("r") { r, _ in r.store(target.value + other.value) }
+        let a = rule("a") { a, n in
+            let v = input.value + (selfReads ? target.value : 0)
+            if n == 2 {
+                probe(question, "setting")
+                set(target)
+                probe(question, "returned")
+            }
+            a.store(v)
+        }
+        if reader { read(question, "r", r) }
+        read(question, "a", a)
+        input.value = 2
+        if staleReader { other.value = 1 }
+        read(question, "a", a)
+        probe(question, "target=\(target.value)")
+        if reader { read(question, "r", r) }
+        read(question, "a", a)
+    }
+}
+
 private struct Writer: StatefulRule {
     typealias Value = Int
 
@@ -302,291 +334,40 @@ struct UpdateProbe {
     @Test func g_q02_seedNeverStored() { seeded("q02", stores: nil) }
     @Test func g_q03_seedStoredAgain() { seeded("q03", stores: 2) }
 
-    // q04-q06: what a mutated body shows.
-    @Test func g_q04_mutateInvalidating() { mutate("q04", invalidating: true) }
-    @Test func g_q05_mutateQuietly() { mutate("q05", invalidating: false) }
-    @Test func g_q06_mutateNeverRun() { mutate("q06", invalidating: false, evaluated: false) }
 
-    // q07-q09: AGGraphRegisterDependency.
-    @Test func g_q07_registerAlways() { depend("q07", registers: { _ in true }) }
-    @Test func g_q08_registerFirstRunOnly() { depend("q08", registers: { $0 == 1 }) }
-    @Test func g_q09_registerOutside() {
-        scene { _, _ in
-            registerDependency(Attribute(value: 1).identifier)
-            probe("q09", "outside returned")
+    // v: sets of `target` in the second run of `a`, with `target` read by others.
+    @Test func g_v1_cleanReader() { setRead("v1", reader: true) { $0.value = 20 } }
+    @Test func g_v2_runningReader() { setRead("v2", selfReads: true) { $0.value = 20 } }
+    @Test func g_v3_staleReader() { setRead("v3", reader: true, staleReader: true) { $0.value = 20 } }
+    @Test func g_v4_equalValue() { setRead("v4", reader: true) { $0.value = 10 } }
+    @Test func g_v5_invalidate() { setRead("v5", reader: true) { $0.invalidateValue() } }
+    @Test func g_v6_otherThread() {
+        setRead("v6", reader: true) { target in
+            let done = DispatchSemaphore(value: 0)
+            Thread { target.value = 20; done.signal() }.start()
+            _ = done.wait(timeout: .now() + 5)
         }
     }
-    @Test func g_q09_registerSelf() {
-        scene { _, _ in
-            let a = rule("a") { a, _ in
-                registerDependency(AnyAttribute.current!)
-                a.store(1)
-            }
-            read("q09", "a", a)
-        }
-    }
+    @Test func g_v7_withoutUpdate() { setRead("v7", reader: true) { target in Graph.withoutUpdate { target.value = 20 } } }
 
-    // q10: AGGraphWithoutUpdate.
-    @Test func g_q10_withoutUpdate() {
+    // v8: the setter runs as an input of a waiting rule, the target has no reader.
+    @Test func g_v8_asInput() {
         scene { _, _ in
             let input = Attribute(value: 1)
-            let a = rule("a") { a, _ in
-                var v = 0
-                agWithoutUpdate {
-                    probe("q10", "inside current=\(AnyAttribute.current?.rawValue ?? 0) subgraph=\(currentSubgraph() != nil)")
-                    v = input.value
+            let target = Attribute(value: 10)
+            let b = rule("b") { b, n in
+                b.store(input.value)
+                if n == 2 {
+                    probe("v8", "setting")
+                    target.value = 20
+                    probe("v8", "returned")
                 }
-                a.store(v)
             }
-            read("q10", "a", a)
+            let outer = rule("outer") { o, _ in o.store(b.value) }
+            read("v8", "outer", outer)
             input.value = 2
-            state("q10", "a", a)
-            read("q10", "a", a)
+            read("v8", "outer", outer)
+            probe("v8", "target=\(target.value)")
         }
     }
-
-    // q11: the argument order of AGGraphWithMainThreadHandler, guessed as (graph, body, handler).
-    @Test func g_q11_handler() {
-        scene { graph, _ in
-            let a = rule("a") { a, _ in a.store(1) }
-            agWithMainThreadHandler(handle(graph), {
-                probe("q11", "body entered")
-                read("q11", "a", a)
-            }, { work in
-                probe("q11", "handler entered")
-                work()
-                probe("q11", "handler done")
-            })
-            probe("q11", "returned")
-        }
-    }
-
-    // q12: AGRetainClosure and AGReleaseClosure.
-    @Test func g_q12_closure() {
-        alarm(20)
-        weak var weakToken: Token?
-        var storage: Closure
-        do {
-            let token = Token()
-            weakToken = token
-            storage = agRetainClosure { _ = token }
-        }
-        probe("q12", "after scope alive=\(weakToken != nil) thunk=\(storage.thunk != 0) context=\(storage.context != 0)")
-        agReleaseClosure(storage)
-        probe("q12", "after release alive=\(weakToken != nil)")
-    }
-
-    // q13: AGGraphInternAttributeType, guessed as (context, body type, make). The type is never run.
-    @Test func g_q13_intern() {
-        scene { graph, _ in
-            typealias F = @convention(c) (Handle) -> Handle
-            let context = symbol("AGGraphGetGraphContext", F.self)(handle(graph))
-            let words = UnsafeMutablePointer<UInt>.allocate(capacity: 16)
-            words.initialize(repeating: 0, count: 16)
-            words[0] = unsafeBitCast(Body.self as Any.Type, to: UInt.self)
-            words[1] = unsafeBitCast(Int.self as Any.Type, to: UInt.self)
-            for round in 1 ... 2 {
-                let index = agIntern(context, Body.self) {
-                    probe("q13", "make called in round \(round)")
-                    return UnsafeRawPointer(words)
-                }
-                probe("q13", "round \(round) index=\(index)")
-            }
-        }
-    }
-
-    // q14: visitBody.
-    @Test func g_q14_visitRule() { visit("rule") { Attribute(SeedRule(seed: 6)).identifier } }
-    @Test func g_q14_visitExternal() { visit("external") { Attribute(value: 6).identifier } }
-    @Test func g_q14_visitOffset() {
-        visit("offset") { Attribute(value: (1, 2)).unsafeOffset(at: 8, as: Int.self).identifier }
-    }
-    @Test func g_q14_visitIndirect() { visit("indirect") { IndirectAttribute(source: Attribute(value: 6)).identifier } }
-
-    // q15-q17: creation and the current subgraph.
-    @Test func g_q15_createWithoutSubgraph() {
-        alarm(20)
-        let graph = Graph()
-        setCurrentSubgraph(nil)
-        probe("q15", "current=\(currentSubgraph() != nil)")
-        let a = Attribute(value: 1)
-        probe("q15", "made value=\(a.value) subgraph=\(subgraphOf(a.identifier) != nil)")
-        withExtendedLifetime(graph) {}
-    }
-    @Test func g_q16_indirectWithoutSubgraph() {
-        scene { _, _ in
-            let source = Attribute(value: 1)
-            setCurrentSubgraph(nil)
-            probe("q16", "making")
-            let a = IndirectAttribute(source: source)
-            probe("q16", "made value=\(a.wrappedValue) subgraph=\(subgraphOf(a.identifier) != nil)")
-        }
-    }
-    @Test func g_q17_currentInRule() {
-        alarm(20)
-        let graph = Graph()
-        let subgraph = Subgraph(graph: graph)
-        let a = subgraph.apply {
-            rule("a") { a, _ in
-                let current = currentSubgraph()
-                probe("q17", "in rule current=\(current != nil) own=\(current == handle(subgraph))")
-                let made = Attribute(value: 1)
-                probe("q17", "made own=\(subgraphOf(made.identifier) == handle(subgraph))")
-                a.store(1)
-            }
-        }
-        probe("q17", "outside current=\(currentSubgraph() != nil)")
-        read("q17", "a", a)
-        withExtendedLifetime((graph, subgraph)) {}
-    }
-
-    // q18: the optional subgraph of attributes that are not ordinary ones.
-    @Test func g_q18_subgraphOrNil() {
-        scene { graph, subgraph in
-            let pair = Attribute(value: (1, 2))
-            let offset = pair.unsafeOffset(at: 8, as: Int.self)
-            let indirect = IndirectAttribute(source: pair)
-            for (label, a) in [("plain", pair.identifier), ("offset", offset.identifier), ("indirect", indirect.identifier)] {
-                probe("q18", "\(label) own=\(subgraphOf(a) == handle(subgraph)) none=\(subgraphOf(a) == nil)")
-            }
-            let doomed = Subgraph(graph: graph)
-            let gone = doomed.apply { Attribute(value: 1) }
-            doomed.invalidate()
-            probe("q18", "destroyed none=\(subgraphOf(gone.identifier) == nil)")
-        }
-    }
-
-    // q19: weak attributes, live and dead.
-    @Test func g_q19_weakNames() {
-        scene { graph, _ in
-            let doomed = Subgraph(graph: graph)
-            let a = doomed.apply { Attribute(value: 1) }
-            let weak = AnyWeakAttribute(a.identifier)
-            probe("q19", "live description=\(weak) id=\(a.identifier)")
-            probe("q19", "nil description=\(AnyWeakAttribute(nil))")
-            doomed.invalidate()
-            probe("q19", "dead description=\(weak)")
-        }
-    }
-
-    // q20: _External, which exports no initializer and no requirement getter.
-    @Test func g_q20_external() {
-        alarm(20)
-        guard let type = _typeByName("14AttributeGraph9_ExternalV") as? any _AttributeBody.Type else {
-            probe("q20", "no type")
-            return
-        }
-        probe("q20", "mode=\(type.comparisonMode) flags=\(type.flags)")
-        probe("q20", "External<Int> mode=\(External<Int>.comparisonMode) flags=\(External<Int>.flags)")
-        func describe<T: _AttributeBody>(_: T.Type) -> String { String(describing: unsafeBitCast((), to: T.self)) }
-        probe("q20", "description=\(describe(type))")
-        probe("q20", "External<Int> description=\(External<Int>())")
-    }
-
-    // q21-q35: setting a value while a rule runs. An abort is the answer.
-    @Test func g_q21_setValue() { setting("q21") { probe("q21", "changed=\($0.setValue(20))") } }
-    @Test func g_q22_valueAssign() { setting("q22") { $0.value = 20 } }
-    @Test func g_q23_wrappedValue() {
-        scene { _, _ in
-            let target = Attribute(value: 10)
-            let a = Attribute(Writer(target: target, source: Attribute(value: 1)))
-            read("q23", "a", a)
-            probe("q23", "target=\(target.value)")
-        }
-    }
-    @Test func g_q24_setEqual() { setting("q24") { probe("q24", "changed=\($0.setValue(10))") } }
-    @Test func g_q25_withoutUpdate() { setting("q25") { target in Graph.withoutUpdate { target.value = 20 } } }
-    @Test func g_q26_updateCallback() {
-        scene { graph, _ in
-            let target = Attribute(value: 10)
-            let a = rule("a") { a, _ in a.store(target.value) }
-            read("q26", "a", a)
-            graph.onUpdate {
-                probe("q26", "setting from the update callback")
-                target.value = 20
-                probe("q26", "returned")
-            }
-            let b = rule("b") { b, _ in b.store(1) }
-            read("q26", "b", b)
-            read("q26", "a", a)
-        }
-    }
-    @Test func g_q27_otherGraph() {
-        alarm(20)
-        let other = Graph()
-        let elsewhere = Subgraph(graph: other)
-        let far = elsewhere.apply { Attribute(value: 10) }
-        setting("q27") { _ in far.value = 20 }
-        withExtendedLifetime((other, elsewhere)) {}
-    }
-    @Test func g_q28_madeInTheRun() {
-        setting("q28") { _ in
-            let made = Attribute(value: 1)
-            made.value = 20
-            probe("q28", "made=\(made.value)")
-        }
-    }
-    @Test func g_q29_noValueYet() {
-        setting("q29") { _ in
-            let made = Attribute<Int>(type: Int.self)
-            probe("q29", "changed=\(made.setValue(20))")
-        }
-    }
-    @Test func g_q30_indirect() {
-        setting("q30") { target in
-            let indirect = IndirectAttribute(source: target)
-            indirect.wrappedValue = 20
-        }
-    }
-    @Test func g_q31_part() {
-        scene { _, _ in
-            let pair = Attribute(value: (1, 2))
-            let part = pair.unsafeOffset(at: 8, as: Int.self)
-            let a = rule("a") { a, _ in
-                probe("q31", "setting")
-                part.value = 20
-                probe("q31", "returned")
-                a.store(1)
-            }
-            read("q31", "a", a)
-        }
-    }
-    @Test func g_q32_contextClosure() {
-        scene { _, _ in
-            let target = Attribute(value: 10)
-            let a = rule("a") { a, _ in a.store(1) }
-            read("q32", "a", a)
-            AnyRuleContext(attribute: a.identifier).update {
-                probe("q32", "setting")
-                target.value = 20
-                probe("q32", "returned target=\(target.value)")
-            }
-        }
-    }
-    @Test func g_q33_mainThreadHandler() {
-        scene { graph, _ in
-            let target = Attribute(value: 10)
-            let a = rule("a") { a, _ in
-                probe("q33", "setting")
-                target.value = 20
-                probe("q33", "returned")
-                a.store(1)
-            }
-            graph.withMainThreadHandler({ work in
-                probe("q33", "handler")
-                work()
-            }, do: { read("q33", "a", a) })
-        }
-    }
-    @Test func g_q34_otherThread() {
-        setting("q34") { target in
-            let done = DispatchSemaphore(value: 0)
-            Thread {
-                target.value = 20
-                done.signal()
-            }.start()
-            if done.wait(timeout: .now() + 5) == .timedOut { probe("q34", "blocked for 5 s") }
-        }
-    }
-    @Test func g_q35_invalidateInRule() { setting("q35") { $0.invalidateValue() } }
 }
