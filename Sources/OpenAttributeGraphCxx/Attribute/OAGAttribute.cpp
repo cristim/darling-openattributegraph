@@ -28,6 +28,8 @@ extern "C" void OAGSwiftUpdateRule(long index, void *body, OAGAttribute attribut
 extern "C" void OAGSwiftDestroyBody(long index, void *body);
 extern "C" void OAGSwiftRetainRuleType(long index);
 extern "C" void OAGSwiftReleaseRuleType(long index);
+extern "C" const void *OAGSwiftMainThreadHandlerGraph();
+extern "C" void OAGSwiftRunOnMainThread(void (*function)(const void *context), const void *context);
 // Implemented with the subgraphs (OAGSubgraph.cpp).
 bool OAGSubgraphIsInvalidated(OAGSubgraphRef subgraph);
 OAGGraphRef OAGSubgraphFindGraph(OAGSubgraphRef subgraph);
@@ -175,6 +177,8 @@ StoredAttribute *attributes = nullptr;
 uint32_t attributeUses = 0;
 bool destructionPending = false;
 bool destroyingAttributes = false;
+// A destruction round was passed to a main thread handler that has not returned yet.
+bool handingOver = false;
 uint64_t updateCount = 0;
 // Ids are consecutive multiples of kAttributeIDStride and never reused, so a lookup, which every read and write does,
 // is an index into this table. Slot 0 belongs to no attribute, and destroyed ones leave theirs empty.
@@ -636,15 +640,25 @@ void destroy_attribute(StoredAttribute *entry) {
     delete entry;
 }
 
+// Called with attributeLock held.
+bool is_pending_in_graph_locked(const void *graph) {
+    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+        if (entry->subgraphInvalid && entry->graph == graph) return true;
+    }
+    return false;
+}
+
 // Called with attributeLock held, which is released while Swift code runs (_destroySelf and deinitializers). That
 // code may invalidate more subgraphs; they are picked up here, and `destroyingAttributes` keeps it from re-entering.
 // Entries are only removed here, so the pointers stay valid while the lock is released.
-void destroy_invalidated_locked(OAGAttribute keep) {
+void destroy_invalidated_locked(OAGAttribute keep, const void *handlerGraph = nullptr) {
     if (destroyingAttributes) return;
     destroyingAttributes = true;
     std::vector<StoredAttribute *> batch;
     // `keep` is checked every round: destroy() and deinitializers may invalidate what it reads through.
-    while (attributeUses == 0 && destructionPending && !is_invalidated_locked(keep)) {
+    // With `handlerGraph`, stops before a round while attributes of that graph wait: they are for its handler.
+    while (attributeUses == 0 && destructionPending && !is_invalidated_locked(keep) &&
+           !(handlerGraph != nullptr && is_pending_in_graph_locked(handlerGraph))) {
         batch.clear();
         // All bodies first, while the values of the invalidated attributes can still be read. One never evaluated cannot
         // be read once its own destroy() has run.
@@ -745,6 +759,12 @@ void destroy_invalidated_locked(OAGAttribute keep) {
     destroyingAttributes = false;
 }
 
+void destroy_invalidated(const void *keep) {
+    pthread_mutex_lock(&attributeLock);
+    destroy_invalidated_locked(*static_cast<const OAGAttribute *>(keep));
+    pthread_mutex_unlock(&attributeLock);
+}
+
 // Called with attributeLock held, for a new attribute and the subgraph current at its creation. Inside a rule, a
 // subgraph applied since the evaluation started owns it. Otherwise the rule caches it, so it lives as long as the
 // rule, whoever caused the evaluation.
@@ -785,8 +805,22 @@ void OAGAttributesBeginUse() {
 }
 
 void OAGAttributesEndUse(OAGAttribute keep) {
+    const void *handlerGraph = OAGSwiftMainThreadHandlerGraph();
     pthread_mutex_lock(&attributeLock);
-    if (--attributeUses == 0 && destructionPending) destroy_invalidated_locked(keep);
+    if (--attributeUses == 0 && destructionPending && !handingOver) {
+        // Also a destroy() run here may invalidate attributes of the handler's graph.
+        destroy_invalidated_locked(keep, handlerGraph);
+        // Not while destroying: a read inside destroy() must not enter the handler again.
+        if (handlerGraph != nullptr && !destroyingAttributes && is_pending_in_graph_locked(handlerGraph)) {
+            // Set until the handler returns: it may use the graph before it calls the body, or never call it. What it
+            // invalidates after the body waits for the next use.
+            handingOver = true;
+            pthread_mutex_unlock(&attributeLock);
+            OAGSwiftRunOnMainThread(destroy_invalidated, &keep);
+            pthread_mutex_lock(&attributeLock);
+            handingOver = false;
+        }
+    }
     pthread_mutex_unlock(&attributeLock);
 }
 
@@ -799,8 +833,14 @@ void OAGAttributesForgetSubgraph(OAGSubgraphRef subgraph) {
     pthread_mutex_unlock(&attributeLock);
 }
 
-// Called while the graph is being invalidated or released. Frees what is kept for it. A released graph is forgotten by
-// its attributes, which may outlive it.
+namespace {
+void destroy_values(const void *values) {
+    for (auto &value : *static_cast<std::vector<TakenValue> *>(const_cast<void *>(values))) value.destroy();
+}
+}
+
+// Called while the graph is being invalidated or released. Frees what is kept for it, the values through its main thread
+// handler if it has one. A released graph is forgotten by its attributes, which may outlive it.
 // A deinitializer of such a value must not strongly read another destroyed attribute of the graph: that aborts.
 void OAGAttributesForgetGraph(OAGGraphRef graph, bool released) {
     std::vector<TakenValue> values;
@@ -820,7 +860,9 @@ void OAGAttributesForgetGraph(OAGGraphRef graph, bool released) {
         left = leftValues.erase(left);
     }
     pthread_mutex_unlock(&attributeLock);
-    for (auto &value : values) value.destroy();
+    if (!values.empty() && OAGSwiftMainThreadHandlerGraph() == graph) OAGSwiftRunOnMainThread(destroy_values, &values);
+    // Without a handler, and what a handler did not run.
+    destroy_values(&values);
 }
 
 // False once the attribute, or a source it reads through, is destroyed.
