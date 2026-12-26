@@ -2060,8 +2060,19 @@ std::pair<CacheKey, OAGAttribute> find_cached_attribute(OAGAttribute owner, OAGT
             if (found == OAGAttributeNil && is_equal_value(other.buffer, body, bodyType)) found = id;
             other.destroy();
         }
-        // == can have destroyed it: search again.
-        if (found == OAGAttributeNil || OAGAttributeExists(found)) return {key, found};
+        // == and the deinitializers can have destroyed it, or cached an equal one: search again.
+        if (found != OAGAttributeNil) {
+            if (OAGAttributeExists(found)) return {key, found};
+            continue;
+        }
+        pthread_mutex_lock(&attributeLock);
+        const auto [first, last] = cachedAttributes.equal_range(key);
+        const bool added = std::any_of(first, last, [&candidates](const auto &item) {
+            return std::none_of(candidates.begin(), candidates.end(),
+                                [&item](const auto &candidate) { return candidate.first == item.second; });
+        });
+        pthread_mutex_unlock(&attributeLock);
+        if (!added) return {key, found};
     }
 }
 
