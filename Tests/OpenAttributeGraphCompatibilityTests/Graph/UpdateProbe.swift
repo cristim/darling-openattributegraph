@@ -126,263 +126,136 @@ private func move3(_ first: Subgraph?, _ second: Subgraph?, _ third: Subgraph?) 
 @Suite(.enabled(if: compatibilityTestEnabled), .serialized)
 struct UpdateProbe {
     @Test
-    func g_deferredSearch() {
+    func g_bothWays() {
         alarm(20)
         defer { alarm(0) }
         let graph = Graph()
         var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let flag = AnyAttribute.Flags(rawValue: 1)
-        _ = flag
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph)
         func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
-        probe("deferredSearch", "start")
-        let source = make(a, 1)
-        let reader = sum(b, source)
-        let outer = sum(a, reader)
-        name(source.identifier, "source"); name(reader.identifier, "reader"); name(outer.identifier, "outer")
-        _ = outer.value
-        let was = graph.beginDeferringSubgraphInvalidation()
-        probe("deferredSearch.during", n.search(source.identifier, .searchOutputs) { if b.isValid { b.invalidate() } })
-        probe("deferredSearch.after", n.search(source.identifier, .searchOutputs))
-        probe("deferredSearch.fromIt", n.search(reader.identifier, .searchInputs))
-        graph.endDeferringSubgraphInvalidation(wasDeferring: was)
-        probe("deferredSearch.ended", n.search(source.identifier, .searchOutputs))
-        withExtendedLifetime((graph, n, a, b, c, d)) {}
-    }
-
-    @Test
-    func g_invalidateGiven() {
-        alarm(20)
-        defer { alarm(0) }
-        let graph = Graph()
-        var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let flag = AnyAttribute.Flags(rawValue: 1)
-        _ = flag
-        func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
-        probe("invalidateGiven", "start")
-        let source = make(a, 1)
-        let reader = sum(b, source)
-        let outer = sum(a, reader)
-        name(source.identifier, "source"); name(reader.identifier, "reader"); name(outer.identifier, "outer")
-        _ = outer.value
-        probe("invalidateGiven", n.search(reader.identifier, .searchOutputs) { if b.isValid { b.invalidate() } })
-        withExtendedLifetime((graph, n, a, b, c, d)) {}
-    }
-
-    @Test
-    func g_invalidateGivenDeferred() {
-        alarm(20)
-        defer { alarm(0) }
-        let graph = Graph()
-        var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let flag = AnyAttribute.Flags(rawValue: 1)
-        _ = flag
-        func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
-        probe("invalidateGivenDeferred", "start")
-        let source = make(a, 1)
-        let reader = sum(b, source)
-        let outer = sum(a, reader)
-        name(source.identifier, "source"); name(reader.identifier, "reader"); name(outer.identifier, "outer")
-        _ = outer.value
-        let was = graph.beginDeferringSubgraphInvalidation()
-        probe("invalidateGivenDeferred", n.search(reader.identifier, .searchOutputs) { if b.isValid { b.invalidate() } })
-        graph.endDeferringSubgraphInvalidation(wasDeferring: was)
-        withExtendedLifetime((graph, n, a, b, c, d)) {}
-    }
-
-    @Test
-    func g_orphanIndirect() {
-        alarm(20)
-        defer { alarm(0) }
-        let graph = Graph()
-        var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let flag = AnyAttribute.Flags(rawValue: 1)
-        _ = flag
-        func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
-        probe("orphanIndirect", "start")
-        let source = make(b, 1)
-        let indirect = a.apply { IndirectAttribute(source: source) }
-        let reader = sum(a, indirect.projectedValue)
-        name(source.identifier, "source"); name(indirect.identifier, "indirect"); name(reader.identifier, "reader")
-        _ = reader.value
-        b.invalidate()
-        probe("orphanIndirect.inputs", n.search(reader.identifier, .searchInputs))
-        probe("orphanIndirect.fromIndirect", n.search(indirect.identifier, .searchOutputs))
-        withExtendedLifetime((graph, n, a, b, c, d)) {}
-    }
-
-    @Test
-    func g_indirectOrder() {
-        alarm(20)
-        defer { alarm(0) }
-        let graph = Graph()
-        var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let flag = AnyAttribute.Flags(rawValue: 1)
-        _ = flag
-        func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
-        probe("indirectOrder", "start")
+        probe("bothWays", "start")
         let p = make(a, 1), q = make(a, 2)
         let indirect = a.apply { IndirectAttribute(source: p) }
-        let reader = sum(a, q, indirect.projectedValue)
+        let reader = sum(a, p, q, indirect.projectedValue)
+        let late = make(a, 3)
+        let around = a.apply { IndirectAttribute(source: late) }
+        let second = make(a, 4)
+        let reader2 = sum(a, around.projectedValue, second, late)
         name(p.identifier, "p"); name(q.identifier, "q"); name(indirect.identifier, "indirect"); name(reader.identifier, "reader")
+        name(late.identifier, "late"); name(second.identifier, "second"); name(reader2.identifier, "reader2")
         _ = reader.value
-        probe("indirectOrder", n.search(reader.identifier, .searchInputs))
-        withExtendedLifetime((graph, n, a, b, c, d)) {}
+        _ = reader2.value
+        probe("bothWays.first", n.search(reader.identifier, .searchInputs))
+        probe("bothWays.second", n.search(reader2.identifier, .searchInputs))
+        withExtendedLifetime((graph, n, a, b, c)) {}
     }
 
     @Test
-    func g_droppedInput() {
+    func g_insideRule() {
         alarm(20)
         defer { alarm(0) }
         let graph = Graph()
         var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let flag = AnyAttribute.Flags(rawValue: 1)
-        _ = flag
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph)
         func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
-        probe("droppedInput", "start")
-        let p = make(a, 1), q = make(a, 2), useQ = make(a, 0)
-        let reader = a.apply { Attribute(Sum { useQ.value == 0 ? [p] : [q] }) }
-        name(p.identifier, "p"); name(q.identifier, "q"); name(useQ.identifier, "useQ"); name(reader.identifier, "reader")
-        _ = reader.value
-        useQ.value = 1
-        probe("droppedInput.dirty", n.search(reader.identifier, .searchInputs))
-        _ = reader.value
-        probe("droppedInput.inputs", n.search(reader.identifier, .searchInputs))
-        probe("droppedInput.outputs", n.search(p.identifier, .searchOutputs))
-        withExtendedLifetime((graph, n, a, b, c, d)) {}
-    }
-
-    @Test
-    func g_childOrder() {
-        alarm(20)
-        defer { alarm(0) }
-        let graph = Graph()
-        var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let flag = AnyAttribute.Flags(rawValue: 1)
-        _ = flag
-        func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
-        probe("childOrder", "start")
-        a.addChild(b); a.addChild(c); a.addChild(d)
-        b.invalidate()
-        probe("childOrder.childInvalidated", n.tree(a))
-        withExtendedLifetime((graph, n, a, b, c, d)) {}
-    }
-
-    @Test
-    func g_childOrderShared() {
-        alarm(20)
-        defer { alarm(0) }
-        let graph = Graph()
-        var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let flag = AnyAttribute.Flags(rawValue: 1)
-        _ = flag
-        func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
-        probe("childOrderShared", "start")
-        let other = Subgraph(graph: graph)
-        a.addChild(b); a.addChild(c); a.addChild(d)
-        other.addChild(b)
-        other.invalidate()
-        probe("childOrder.otherParentInvalidated", n.tree(a))
-        withExtendedLifetime((graph, n, a, b, c, d)) {}
-    }
-
-    @Test
-    func g_removeTags() {
-        alarm(20)
-        defer { alarm(0) }
-        let graph = Graph()
-        var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let flag = AnyAttribute.Flags(rawValue: 1)
-        _ = flag
-        func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
-        probe("removeTags", "start")
-        a.addChild(b, tag: 1); a.addChild(c, tag: 2); a.addChild(d, tag: 3)
-        a.removeChild(b)
-        var tags: [UInt8] = []
-        for index in 0 ..< a.childCount { var tag: UInt8 = 99; _ = a.child(at: index, tag: &tag); tags.append(tag) }
-        probe("removeTags", "\(n.tree(a)) \(tags)")
-        withExtendedLifetime((graph, n, a, b, c, d)) {}
-    }
-
-    @Test
-    func g_madeInOtherSubgraph() {
-        alarm(20)
-        defer { alarm(0) }
-        let graph = Graph()
-        var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let flag = AnyAttribute.Flags(rawValue: 1)
-        _ = flag
-        func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
-        probe("madeInOtherSubgraph", "start")
-        var made: Attribute<Int>?
-        let rule = a.apply { Attribute(Closure(body: { () -> Int in
-            b.apply { let new = Attribute(value: 1); new.flags = flag; made = new }
+        probe("insideRule", "start")
+        let source = make(a, 1)
+        let reader = sum(b, source)
+        let outer = sum(a, reader)
+        name(source.identifier, "source"); name(reader.identifier, "reader"); name(outer.identifier, "outer")
+        _ = outer.value
+        let rule = make(a, rule: {
+            probe("insideRule.before", n.search(source.identifier, .searchOutputs))
+            b.invalidate()
+            probe("insideRule.invalidated", n.search(source.identifier, .searchOutputs))
             return 1
-        })) }
+        })
         _ = rule.value
-        var seen: [String] = []
-        a.forEach(flag) { seen.append($0.rawValue == made!.identifier.rawValue ? "a:made" : "a:other") }
-        b.forEach(flag) { seen.append($0.rawValue == made!.identifier.rawValue ? "b:made" : "b:other") }
-        probe("madeInOther", "a \(a.intersects(flags: flag)) b \(b.intersects(flags: flag)) \(seen)")
-        withExtendedLifetime((graph, n, a, b, c, d)) {}
+        probe("insideRule.after", n.search(source.identifier, .searchOutputs))
+        withExtendedLifetime((graph, n, a, b, c)) {}
     }
 
     @Test
-    func g_flagsOnIndirect() {
+    func g_deferredOffset() {
         alarm(20)
         defer { alarm(0) }
         let graph = Graph()
         var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let flag = AnyAttribute.Flags(rawValue: 1)
-        _ = flag
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph)
         func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
-        probe("flagsOnIndirect", "start")
+        probe("deferredOffset", "start")
         let source = make(a, 1)
-        let indirect = b.apply { IndirectAttribute(source: source) }
-        indirect.identifier.flags = flag
-        let part = c.apply { source.unsafeOffset(at: 0, as: Int.self) }
-        probe("flagsOnIndirect", "source \(source.identifier.flags.rawValue) a \(a.intersects(flags: flag)) b \(b.intersects(flags: flag)) c \(c.intersects(flags: flag))")
-        withExtendedLifetime(part) {}
-        withExtendedLifetime((graph, n, a, b, c, d)) {}
+        let view = b.apply { source.unsafeOffset(at: 0, as: Int.self) }
+        let reader = sum(a, view)
+        name(source.identifier, "source"); name(view.identifier, "view"); name(reader.identifier, "reader")
+        _ = reader.value
+        let was = graph.beginDeferringSubgraphInvalidation()
+        b.invalidate()
+        probe("deferredOffset.reader", n.search(reader.identifier, .searchInputs))
+        probe("deferredOffset.source", n.search(source.identifier, .searchOutputs))
+        probe("deferredOffset.view", n.search(view.identifier, .searchOutputs))
+        graph.endDeferringSubgraphInvalidation(wasDeferring: was)
+        probe("deferredOffset.ended", n.search(reader.identifier, .searchInputs))
+        withExtendedLifetime((graph, n, a, b, c)) {}
     }
 
     @Test
-    func g_flagsOnOffset() {
+    func g_deferredIndirect() {
         alarm(20)
         defer { alarm(0) }
         let graph = Graph()
         var n = Names()
-        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph), d = Subgraph(graph: graph)
-        n.subgraphs = [(a, "a"), (b, "b"), (c, "c"), (d, "d")]
-        let flag = AnyAttribute.Flags(rawValue: 1)
-        _ = flag
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph)
         func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
-        probe("flagsOnOffset", "start")
+        probe("deferredIndirect", "start")
         let source = make(a, 1)
-        let part = c.apply { source.unsafeOffset(at: 0, as: Int.self) }
-        part.identifier.flags = flag
-        probe("flagsOnOffset", "source \(source.identifier.flags.rawValue) a \(a.intersects(flags: flag)) c \(c.intersects(flags: flag))")
-        withExtendedLifetime((graph, n, a, b, c, d)) {}
+        let view = b.apply { IndirectAttribute(source: source).projectedValue }
+        let reader = sum(a, view)
+        name(source.identifier, "source"); name(view.identifier, "view"); name(reader.identifier, "reader")
+        _ = reader.value
+        let was = graph.beginDeferringSubgraphInvalidation()
+        b.invalidate()
+        probe("deferredIndirect.reader", n.search(reader.identifier, .searchInputs))
+        probe("deferredIndirect.source", n.search(source.identifier, .searchOutputs))
+        probe("deferredIndirect.view", n.search(view.identifier, .searchOutputs))
+        graph.endDeferringSubgraphInvalidation(wasDeferring: was)
+        probe("deferredIndirect.ended", n.search(reader.identifier, .searchInputs))
+        withExtendedLifetime((graph, n, a, b, c)) {}
+    }
+
+    @Test
+    func g_offsetOfDestroyed() {
+        alarm(20)
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph)
+        func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
+        probe("offsetOfDestroyed", "start")
+        let source = make(b, 1)
+        let view = a.apply { source.unsafeOffset(at: 0, as: Int.self) }
+        let reader = sum(a, view)
+        name(source.identifier, "source"); name(view.identifier, "view"); name(reader.identifier, "reader")
+        _ = reader.value
+        b.invalidate()
+        probe("offsetOfDestroyed.reader", n.search(reader.identifier, .searchInputs))
+        probe("offsetOfDestroyed.view", n.search(view.identifier, .searchOutputs))
+        withExtendedLifetime((graph, n, a, b, c)) {}
+    }
+
+    @Test
+    func g_destroyedStartName() {
+        alarm(20)
+        defer { alarm(0) }
+        let graph = Graph()
+        var n = Names()
+        let a = Subgraph(graph: graph), b = Subgraph(graph: graph), c = Subgraph(graph: graph)
+        func name(_ attribute: AnyAttribute, _ name: String) { n.attributes.append((attribute.rawValue, name)) }
+        probe("destroyedStartName", "start")
+        let source = make(b, 1)
+        name(source.identifier, "source")
+        b.invalidate()
+        _ = source.identifier.breadthFirstSearch(options: .searchOutputs) { probe("destroyedStart.id", "same=\($0 == source.identifier) nil=\($0 == .nil)"); return false }
+        withExtendedLifetime((graph, n, a, b, c)) {}
     }
 }
