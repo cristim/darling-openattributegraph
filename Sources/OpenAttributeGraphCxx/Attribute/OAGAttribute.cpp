@@ -2435,13 +2435,15 @@ OAG::FrameSnapshot OAG::snapshot_frame(OAGAttribute rule) {
     pthread_mutex_lock(&attributeLock);
     // It is running, so the use of its evaluation keeps it.
     const auto *entry = findAttribute(rule);
-    FrameSnapshot frame{rule, entry->bodyType, entry->type, {}};
+    FrameSnapshot frame{rule, entry->data->id, entry->bodyType, entry->type, {}};
     for (const auto &[input, observer] : inputs_locked(entry, nullptr, 0)) {
         // As on macOS, an input stays listed until the end of the first run that does not read it.
         if (!observer->explicitInput && observer->known.update < entry->previousUpdate) continue;
         const uint64_t seen = observer->known.update == entry->update ? observer->known.previousGeneration
                                                                       : observer->known.generation;
-        frame.inputs.push_back({observer->readAs, input->bodyType, input->type, seen != input->generation});
+        const auto [node, offset] = find_source_locked(observer->readAs);
+        frame.inputs.push_back(
+            {observer->readAs, node, offset, input->bodyType, input->type, seen != input->generation});
     }
     pthread_mutex_unlock(&attributeLock);
     std::sort(frame.inputs.begin(), frame.inputs.end(),
