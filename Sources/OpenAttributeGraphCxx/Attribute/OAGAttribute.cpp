@@ -1044,6 +1044,112 @@ void OAGGraphAddInput(OAGAttribute attribute1, OAGAttribute attribute2, OAGInput
     pthread_mutex_unlock(&attributeLock);
 }
 
+namespace {
+// Called with attributeLock held. What a search visits for `id`: offset attributes stand for their source, indirect ones
+// for themselves. Null if that is destroyed.
+StoredAttribute *search_node_locked(OAGAttribute id) {
+    auto *entry = findAttribute(id);
+    while (entry != nullptr && entry->parent != OAGAttributeNil && entry->defaultSource == OAGAttributeNil) {
+        entry = findAttribute(entry->parent);
+    }
+    return entry;
+}
+
+// Called with attributeLock held. True if the record is an input of its owner now: added as one, or read (or lent) in
+// the latest evaluation, or any recorded read while the next one runs.
+bool is_current_input(const ObservedGeneration *observer, const StoredAttribute *owner) {
+    return observer->explicitInput || owner->updating || observer->known.update == owner->update;
+}
+
+// Called with attributeLock held. Appends the neighbors of `node` that were not met before: inputs first, in the order
+// they were created, then outputs, in the order they first read. `graph` keeps the search in one graph context; null
+// follows everything, as do attributes without a graph.
+void search_expand_locked(const StoredAttribute *node, OAGSearchOptions options, OAGGraphRef graph,
+                          std::vector<OAGAttribute> &queue, std::unordered_set<OAGAttribute> &seen) {
+    const auto visit = [&](const StoredAttribute *next) {
+        if (graph != nullptr && next->graph != nullptr && next->graph != graph) return;
+        if (seen.insert(next->id).second) queue.push_back(next->id);
+    };
+    const bool indirect = node->parent != OAGAttributeNil;
+    if (options & OAGSearchOptionsSearchInputs) {
+        std::vector<const StoredAttribute *> inputs;
+        if (indirect) {
+            if (const auto *source = resolve_locked(node->id)) inputs.push_back(source);
+        }
+        for (const auto &[input, observer] : node->inputs) {
+            if (is_current_input(observer, node)) inputs.push_back(input);
+        }
+        std::sort(inputs.begin(), inputs.end(), [](const auto *lhs, const auto *rhs) { return lhs->id < rhs->id; });
+        for (const auto *input : inputs) visit(input);
+    }
+    if (options & OAGSearchOptionsSearchOutputs) {
+        // Reads through an indirect attribute are recorded on its source.
+        const auto *holder = indirect ? record_holder_locked(node->id) : node;
+        if (holder == nullptr) return;
+        for (auto *observer = holder->observers; observer != nullptr; observer = observer->next) {
+            if (indirect && !reads_through_locked(observer->key.attribute, node->id)) continue;
+            const auto *owner = findAttribute(observer->owner);
+            if (owner != nullptr && is_current_input(observer, owner)) visit(owner);
+        }
+    }
+}
+}
+
+// The predicate may use the graph, so the search looks its way on only after each call, keeps identifiers (which are
+// never reused) instead of entries and skips what was destroyed or invalidated meanwhile.
+bool OAGGraphSearch(OAGAttribute attribute,
+                    OAGSearchOptions options,
+                    const bool (*predicate)(const void * _Nullable context OAG_SWIFT_CONTEXT, OAGAttribute attribute) OAG_SWIFT_CC(swift),
+                    const void * _Nullable context) {
+    OAG::ClosureFunction<bool, OAGAttribute> body(predicate, context);
+    // Called with attributeLock held, which it releases. The use lasts only while the predicate runs, so that it can
+    // use what it is given.
+    const auto call = [&body](OAGAttribute id) {
+        ++attributeUses;
+        pthread_mutex_unlock(&attributeLock);
+        const bool stop = body(id);
+        OAGAttributesEndUse(OAGAttributeNil);
+        return stop;
+    };
+    pthread_mutex_lock(&attributeLock);
+    const auto *start = search_node_locked(attribute);
+    if (start == nullptr || start->subgraphInvalid) {
+        // A destroyed attribute is reported once and leads nowhere; an identifier that never was one is not reported.
+        const bool allocated = attribute != 0 && attribute % kAttributeIDStride == 0 &&
+            attribute / kAttributeIDStride < attributeTable.size();
+        if (allocated) return call(attribute);
+        pthread_mutex_unlock(&attributeLock);
+        return false;
+    }
+    OAGGraphRef graph = nullptr;
+    if (!(options & OAGSearchOptionsTraverseGraphContexts)) {
+        const auto *source = resolve_locked(start->id);
+        graph = source != nullptr ? source->graph : nullptr;
+    }
+    std::vector<OAGAttribute> queue{start->id};
+    std::unordered_set<OAGAttribute> seen{start->id};
+    pthread_mutex_unlock(&attributeLock);
+
+    for (size_t position = 0; position < queue.size(); ++position) {
+        const OAGAttribute id = queue[position];
+        pthread_mutex_lock(&attributeLock);
+        const auto *node = findAttribute(id);
+        if (node == nullptr || node->subgraphInvalid) {
+            pthread_mutex_unlock(&attributeLock);
+            continue;
+        }
+        // An indirect attribute to start at is only passed through.
+        if (position != 0 || node->parent == OAGAttributeNil) {
+            if (call(id)) return true;
+            pthread_mutex_lock(&attributeLock);
+            node = findAttribute(id);
+        }
+        if (node != nullptr && !node->subgraphInvalid) search_expand_locked(node, options, graph, queue, seen);
+        pthread_mutex_unlock(&attributeLock);
+    }
+    return false;
+}
+
 const OAGAttributeInfo OAGGraphGetAttributeInfo(OAGAttribute attribute) {
     const OAG::AttributeID id = OAG::AttributeID(attribute);
     id.checkIsDirect();
