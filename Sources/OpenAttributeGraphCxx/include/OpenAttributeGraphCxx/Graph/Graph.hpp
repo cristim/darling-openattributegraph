@@ -12,6 +12,7 @@
 #include <OpenAttributeGraph/Private/CFRuntime.h>
 #include <OpenAttributeGraphCxx/Data/ClosureFunction.hpp>
 #include <atomic>
+#include <vector>
 
 OAG_ASSUME_NONNULL_BEGIN
 
@@ -24,12 +25,14 @@ class Graph final {
 public:
     class Context final {
     private:
+        friend class Graph;
         Graph * _Nullable _graph;
         const void * _Nullable _context;
         OAGUniqueID _id;
         ClosureFunction<void, OAGAttribute> _invalidation_callback;
         ClosureFunction<void> _update_callback;
-        uint64_t unknown1;
+        // An update was asked for and no transaction of the graph has started since.
+        std::atomic<uint64_t> _needsUpdate;
         uint32_t unknown2;
         uint32_t unknown3;
         bool _isInvalid;
@@ -42,6 +45,12 @@ public:
 
         OAGUniqueID get_id() const OAG_NOEXCEPT {
             return _id;
+        }
+
+        void set_needs_update() OAG_NOEXCEPT;
+
+        bool needs_update() const OAG_NOEXCEPT {
+            return _needsUpdate != 0;
         }
         
         OAG_INLINE OAG_CONSTEXPR
@@ -95,6 +104,8 @@ public:
     #endif
 private:
     static pthread_key_t _current_update_key;
+    // The contexts that share this graph.
+    std::vector<Context *> _contexts;
 public:
     // A rule evaluation, subgraph update or update callback on this thread, linked to the outer one.
     // OAGGraphClearUpdate sets the low bit of the thread's pointer to hide them from reads; they still count as updating.
@@ -122,6 +133,8 @@ public:
     std::atomic<uint64_t> updates{0};
     std::atomic<uint64_t> changes{0};
     std::atomic<uint64_t> mainThreadUpdates{0};
+    // True while a context of this graph needs an update.
+    std::atomic<bool> needsUpdate{false};
 
     #if OAG_OBJC_FOUNDATION
     static CFTypeRef description(const Graph * _Nullable graph, NSDictionary* dic);
@@ -130,6 +143,9 @@ public:
     // MARK: - pthread related
     
     static void make_keys() OAG_NOEXCEPT;
+
+    // Runs the update callbacks of the contexts that asked for an update. The caller holds an AttributeUse.
+    void deliver_needs_update() OAG_NOEXCEPT;
 
     OAG_INLINE
     const static pthread_key_t& current_key() OAG_NOEXCEPT {

@@ -1164,7 +1164,15 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
     auto *entry = findAttribute(attribute);
     if (entry != nullptr && entry->ruleIndex != 0 && !entry->external && entry->data != nullptr &&
         !entry->data->thread_is_updating()) {
-        transaction.emplace(entry->data, entry->graph);
+        OAG::Graph *data = entry->data;
+        const OAGGraphRef graph = entry->graph;
+        // Starting it may run update callbacks, which may invalidate what is being read.
+        ++attributeUses;
+        pthread_mutex_unlock(&attributeLock);
+        transaction.emplace(data, graph);
+        OAGAttributesEndUse(attribute);
+        pthread_mutex_lock(&attributeLock);
+        entry = findAttribute(attribute);
     }
     // Identifiers are multiples of four and never reused, so an allocated one that is missing was destroyed.
     // A rule that was destroyed before it produced a value can never produce one, so it reads like a missing one.

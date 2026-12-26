@@ -197,9 +197,9 @@ uint64_t OAGGraphGetCounter(OAGGraphRef graph, OAGGraphCounterQueryType query) {
         case OAGGraphCounterQueryTypeThreadUpdating:
             return data.thread_is_updating();
         case OAGGraphCounterQueryTypeContextNeedsUpdate:
-            return 0;
+            return context.needs_update();
         case OAGGraphCounterQueryTypeNeedsUpdate:
-            return 0;
+            return data.needsUpdate;
         case OAGGraphCounterQueryTypeMainThreadUpdates:
             return data.mainThreadUpdates;
         case OAGGraphCounterQueryTypeCreatedNodes:
@@ -230,7 +230,7 @@ void OAGGraphSetNeedsUpdate(OAGGraphRef graph) {
     if (graph->context.isInvalid()) {
         OAG::precondition_failure("invalidated graph");
     }
-    // graph->context->set_needs_update();
+    graph->context.set_needs_update();
 }
 
 bool OAGGraphBeginDeferringSubgraphInvalidation(OAGGraphRef graph) {
