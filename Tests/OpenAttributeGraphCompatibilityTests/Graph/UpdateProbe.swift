@@ -36,6 +36,9 @@ private let knownWords: Set<String> = [
     "fontname", "fontsize", "penwidth", "peripheries", "rankdir", "box", "ellipse", "record", "dashed", "dotted", "bold",
     "solid", "filled", "rounded", "red", "blue", "green", "black", "gray", "grey", "white", "true", "false", "nil", "null",
     "Int", "Bool", "String", "Swift", "OpenAttributeGraphCompatibilityTests", "UpdateProbe", "more", "n",
+    // Guesses to confirm: printed only where the output has the same word.
+    "inputs", "changed", "ag", "json", "gzon", "External", "external", "value", "Wrote", "data", "to",
+    "cyan", "pink", "gold", "lime", "teal", "plum",
 ]
 
 private func wordShape(_ word: String) -> String {
