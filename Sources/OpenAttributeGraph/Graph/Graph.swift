@@ -130,6 +130,13 @@ func OAGSwiftCopyDescription(
     return _openExistential(unsafeBitCast(type, to: Any.Type.self), do: describe).map { strdup($0) }
 }
 
+// For the "flags" of a type in a graph description.
+@_cdecl("OAGSwiftComparisonMode")
+func OAGSwiftComparisonMode(_ type: UnsafeRawPointer) -> UInt32 {
+    let body = unsafeBitCast(type, to: Any.Type.self) as? any _AttributeBody.Type
+    return UInt32(body?.comparisonMode.rawValue ?? 0)
+}
+
 @_cdecl("OAGSwiftRuleFlags")
 func OAGSwiftRuleFlags(_ index: Int) -> UInt32 {
     graphRuleType(index).flags.rawValue

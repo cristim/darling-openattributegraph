@@ -77,7 +77,7 @@ struct GraphCompatibilityTests {
         #expect(graphs.version == 2)
     }
 
-    @Test(.disabled(if: !compatibilityTestEnabled, "Not implemented on OAG"))
+    @Test
     func graphDescriptionDict() throws {
         let description = try #require(Graph.description(
             nil,
