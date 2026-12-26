@@ -293,9 +293,26 @@ extension Attribute {
         }
     }
 
+    /// Creates an attribute that has `initialValue` and does not run the rule until something makes it stale.
+    public init<R: Rule>(_ rule: R, initialValue: Value) where R.Value == Value {
+        self = withUnsafePointer(to: rule) { pointer in
+            withValuePointer(to: initialValue) { value in
+                Attribute(body: pointer, value: value, flags: R.flags) { R._update }
+            }
+        }
+    }
+
     public init<R: StatefulRule>(_ rule: R) where R.Value == Value {
         self = withUnsafePointer(to: rule) { pointer in
             Attribute(body: pointer, value: nil, flags: R.flags) { R._update }
+        }
+    }
+
+    public init<R: StatefulRule>(_ rule: R, initialValue: Value) where R.Value == Value {
+        self = withUnsafePointer(to: rule) { pointer in
+            withValuePointer(to: initialValue) { value in
+                Attribute(body: pointer, value: value, flags: R.flags) { R._update }
+            }
         }
     }
 }

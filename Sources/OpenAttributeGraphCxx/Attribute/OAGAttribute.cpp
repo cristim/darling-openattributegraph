@@ -1644,8 +1644,9 @@ OAGAttribute create_attribute(long index, const void *body, const void *value, O
                                       OAGAttributeNil, OAGAttributeNil, 0,
                                       value != nullptr ? 1u : 0u, nullptr, subgraph, nullptr, nullptr};
     entry->external = isRule && (OAGSwiftRuleFlags(index) & OAGAttributeTypeFlagsExternal) != 0;
-    // Its value comes from outside: only a read without a value, or an invalidation, runs its body.
-    if (entry->external) {
+    // A value given at creation counts as computed, and one from outside has no rule to run for it: only a read without
+    // a value, or an invalidation or a changed input, runs the body.
+    if (entry->external || value != nullptr) {
         entry->needsEvaluation = false;
         entry->evaluated = true;
     }
