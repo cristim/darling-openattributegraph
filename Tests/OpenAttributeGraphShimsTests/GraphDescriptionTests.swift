@@ -157,6 +157,14 @@ private func number(_ dictionary: NSDictionary?, _ key: String) -> Int? {
     (dictionary?[key] as? NSNumber)?.intValue
 }
 
+private func dot(_ graph: Graph?, _ options: [DescriptionOption: Any]) -> String? {
+    var all: [String: Any] = ["format": "graph/dot"]
+    for (key, value) in options {
+        all[key.rawValue as String] = value
+    }
+    return Graph.description(graph, options: all as NSDictionary) as? String
+}
+
 private func inputs(_ dictionary: NSDictionary?) -> [NSDictionary] {
     dictionary?["inputs"] as? [NSDictionary] ?? []
 }
@@ -367,6 +375,31 @@ struct GraphDescriptionTests {
     }
 
     #if canImport(Darwin)
+    @Test
+    func descriptionOptionKeys() {
+        #expect(DescriptionOption.includeValues.rawValue as String == "include-values")
+        #expect(DescriptionOption.truncationLimit.rawValue as String == "truncation-limit")
+        #expect(DescriptionOption.maxFrames.rawValue as String == "max-frames")
+    }
+
+    @Test
+    func dotFormatTakesValueAndTruncationOptions() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        subgraph.apply {
+            let input = Attribute(value: "abcdefghij")
+            let id = input.identifier.rawValue
+            func expected(_ label: String) -> String {
+                "digraph {\n  _\(id)[label=\"\(id): \(label)\" style=\"bold\"];\n}\n"
+            }
+            #expect(dot(graph, [:]) == expected("String"))
+            #expect(dot(graph, [.includeValues: true]) == expected("String → abcdefghij"))
+            #expect(dot(graph, [.includeValues: true, .truncationLimit: 4]) == expected("Stri… → abcd…"))
+            #expect(dot(graph, [.includeValues: true, .truncationLimit: 0]) == expected("… → …"))
+            #expect(dot(nil, [:]) == nil)
+        }
+    }
+
     @Test
     func stackFrameDescribesTheRuleAndItsInputs() {
         let graph = Graph()
