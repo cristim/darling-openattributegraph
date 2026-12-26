@@ -80,6 +80,16 @@ bool *OAG::Graph::cancel_flag() OAG_NOEXCEPT {
     return innermost != nullptr ? &innermost->cancelled : nullptr;
 }
 
+std::vector<OAGAttribute> OAG::Graph::running_rules() {
+    std::vector<OAGAttribute> rules;
+    for (void *value = pthread_getspecific(current_key()); value != nullptr;) {
+        auto *scope = static_cast<const UpdateScope *>(frame_of(value));
+        if (scope->rule != OAGAttributeNil) rules.push_back(scope->rule);
+        value = scope->_previous;
+    }
+    return rules;
+}
+
 bool OAG::Graph::updates_are_hidden() OAG_NOEXCEPT {
     void *value = pthread_getspecific(current_key());
     return value != frame_of(value);
