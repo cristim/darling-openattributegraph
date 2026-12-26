@@ -36,12 +36,15 @@ void *frame_of(void *value) {
 }
 
 // Without a graph too: an evaluation under a hidden update records its own inputs.
-OAG::Graph::UpdateScope::UpdateScope(Graph *graph, OAGGraphRef ref, bool counts) OAG_NOEXCEPT :
+OAG::Graph::UpdateScope::UpdateScope(Graph *graph, OAGGraphRef ref, bool counts, OAGAttribute keep) OAG_NOEXCEPT :
 _graph(graph),
 _context(ref != nullptr ? &ref->context : nullptr),
 _previous(pthread_getspecific(current_key())) {
-    if (counts && graph != nullptr && !graph->thread_is_updating()) ++graph->transactions;
+    const bool starts = counts && graph != nullptr && !graph->thread_is_updating();
+    if (starts) ++graph->transactions;
     pthread_setspecific(current_key(), this);
+    // Once the thread counts as updating, so that a read in a callback starts no transaction of its own.
+    if (starts) graph->deliver_needs_update(keep);
 }
 
 OAG::Graph::UpdateScope::~UpdateScope() OAG_NOEXCEPT {
