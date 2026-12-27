@@ -40,5 +40,5 @@ extension _External: _AttributeBody {
 }
 
 extension _External: CustomStringConvertible {
-    public var description: String { "External value" }
+    public var description: String { "Set from outside" }
 }

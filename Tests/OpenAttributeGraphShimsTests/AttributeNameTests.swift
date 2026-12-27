@@ -24,7 +24,7 @@ struct AttributeNameTests {
     func theExternalBodyTypeDescribesItself() {
         #expect(_External.comparisonMode == .equatableAlways)
         #expect(_External.flags == [])
-        #expect(String(describing: unsafeBitCast((), to: _External.self)) == "External value")
+        #expect(String(describing: unsafeBitCast((), to: _External.self)) == "Set from outside")
     }
 
     @Test
