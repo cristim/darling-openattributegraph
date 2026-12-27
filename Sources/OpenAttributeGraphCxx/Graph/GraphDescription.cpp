@@ -77,8 +77,8 @@ std::string OAG::type_description(const swift::metadata *type, size_t limit) {
 
 std::string OAG::body_description(const NodeSnapshot &node, size_t limit) {
     std::string result;
-    // The description of the body type that macOS gives an attribute set from outside.
-    if ((node.typeFlags & OAGAttributeTypeFlagsExternal) != 0) result = "External value";
+    // The body type of an attribute set from outside is not worth showing.
+    if ((node.typeFlags & OAGAttributeTypeFlagsExternal) != 0) result = "Set from outside";
     else if (!describe(node.bodyType, node.body, true, result)) result = type_name(node.bodyType);
     return limited(result, limit);
 }
@@ -141,13 +141,12 @@ CFStringRef OAGGraphCopyStackDescription(long max_frames) {
         append(text, "\n");
         // Only the innermost frame lists its inputs.
         if (i != 0 || frame.inputs.empty()) continue;
-        append(text, "  -- inputs:\n");
+        append(text, "  reads:\n");
         for (const auto &input : frame.inputs) {
             append(text, "    ");
             append_attribute(text, input.id, input.bodyType, input.valueType);
-            append(text, input.changed ? ", changed\n" : "\n");
+            append(text, input.changed ? " (changed)\n" : "\n");
         }
-        append(text, "  --\n");
     }
     return text;
 }
