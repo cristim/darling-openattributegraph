@@ -78,7 +78,7 @@ std::string OAG::type_description(const swift::metadata *type, size_t limit) {
 std::string OAG::body_description(const NodeSnapshot &node, size_t limit) {
     std::string result;
     // The description of the body type that macOS gives an attribute set from outside.
-    if ((node.typeFlags & OAGAttributeTypeFlagsExternal) != 0) result = "External value";
+    if ((node.typeFlags & OAGAttributeTypeFlagsExternal) != 0) result = "Set from outside";
     else if (!describe(node.bodyType, node.body, true, result)) result = type_name(node.bodyType);
     return limited(result, limit);
 }
