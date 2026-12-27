@@ -12,7 +12,7 @@ private struct IncrementRule: Rule {
 }
 
 /// What a change costs may depend on the rules it reaches, not on how many attributes there are. The limits are far from
-/// the ratios of a linear search (over 100 and 20), so that a busy machine does not fail them.
+/// the ratios of a linear search (over 100, 20 and 50), so that a busy machine does not fail them.
 @MainActor
 @Suite(.enabled(if: attributeGraphVendor == .oag), .serialized)
 struct InvalidationCostTests {
@@ -101,6 +101,36 @@ struct InvalidationCostTests {
             print("100 rules read: \(short) with 200 rules behind them, \(long) with 10000")
             #expect(long < short * 8)
         }
+    }
+
+    /// Dirty checks and updates look only at the attributes with flags.
+    @Test
+    func aDirtyCheckCostsTheSameInALargeGraph() {
+        let flags = AnyAttribute.Flags(rawValue: 1)
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let rules = subgraph.apply { () -> [Attribute<Int>] in
+            let source = Attribute(value: 0)
+            return (0 ..< 20).map { _ in Attribute(IncrementRule(source: source)) }
+        }
+        for rule in rules { rule.flags = flags }
+        subgraph.update(flags: flags)
+        var dirty = false
+        func costOfChecks() -> Duration {
+            (0 ..< 5).map { _ in
+                ContinuousClock().measure {
+                    for _ in 0 ..< 200 { dirty = subgraph.isDirty(flags: flags) || dirty }
+                }
+            }.min()!
+        }
+        let small = costOfChecks()
+        subgraph.apply {
+            for index in 0 ..< 40_000 { _ = Attribute(value: index) }
+        }
+        let large = costOfChecks()
+        print("200 dirty checks: \(small) in a small graph, \(large) with 40000 more attributes")
+        #expect(!dirty)
+        #expect(large < small * 10)
     }
 
     /// Two ways lead to the last rule.

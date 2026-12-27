@@ -157,6 +157,26 @@ struct SubgraphUpdateTests {
     }
 
     @Test
+    func forEachVisitsInCreationOrder() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let log = Log()
+        let rules = subgraph.apply { (0 ..< 4).map { _ in Attribute(CountingRule(log: log)) } }
+        // The order in which the flags are set does not matter.
+        for index in [2, 0, 3, 1] { rules[index].flags = removable }
+        func visited() -> [AnyAttribute] {
+            var result: [AnyAttribute] = []
+            subgraph.forEach(removable) { result.append($0) }
+            return result
+        }
+        #expect(visited() == rules.map(\.identifier))
+        rules[1].flags = []
+        #expect(visited() == [0, 2, 3].map { rules[$0].identifier })
+        rules[1].flags = [removable, transactional]
+        #expect(visited() == rules.map(\.identifier))
+    }
+
+    @Test
     func attributeInfoNamesTheBodyAndValueTypesAndBody() {
         let graph = Graph()
         let subgraph = Subgraph(graph: graph)
