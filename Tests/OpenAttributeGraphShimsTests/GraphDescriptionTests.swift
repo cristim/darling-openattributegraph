@@ -214,9 +214,8 @@ struct GraphDescriptionTests {
             let outer = Attribute(StackOuter(inner: middle))
             #expect(outer.value == 1)
             let first = "  #0: \(line(inner.identifier, "StackStep -> Int"))\n" +
-                "  -- inputs:\n" +
-                "    \(line(input.identifier, "External<Int> -> Int")), changed\n" +
-                "  --\n"
+                "  reads:\n" +
+                "    \(line(input.identifier, "External<Int> -> Int")) (changed)\n"
             let second = "  #1: \(line(middle.identifier, "StackOuter -> Int"))\n"
             let third = "  #2: \(line(outer.identifier, "StackOuter -> Int"))\n"
             #expect(texts[8] == first + second + third)
@@ -245,9 +244,9 @@ struct GraphDescriptionTests {
                 text = Graph.stackDescription(maxFrames: 1)
             })
             func expected(_ inputs: [(AnyAttribute, String, Bool)]) -> String {
-                "  #0: \(line(rule.identifier, "StackSelecting -> Int"))\n  -- inputs:\n" +
-                    inputs.map { "    \(line($0.0, "External<\($0.1)> -> \($0.1)"))\($0.2 ? ", changed" : "")\n" }
-                    .joined() + "  --\n"
+                "  #0: \(line(rule.identifier, "StackSelecting -> Int"))\n  reads:\n" +
+                    inputs.map { "    \(line($0.0, "External<\($0.1)> -> \($0.1)"))\($0.2 ? " (changed)" : "")\n" }
+                    .joined()
             }
             #expect(rule.value == 3)
             #expect(text == expected([
@@ -283,7 +282,7 @@ struct GraphDescriptionTests {
             graph.withMainThreadHandler({ run in runOnAnotherThread(run) }) {
                 #expect(outer.value == 1)
             }
-            #expect(text.hasSuffix("  --\n  #1: \(line(outer.identifier, "StackOuter -> Int"))\n"))
+            #expect(text.hasSuffix("\n  #1: \(line(outer.identifier, "StackOuter -> Int"))\n"))
         }
     }
 
@@ -315,13 +314,13 @@ struct GraphDescriptionTests {
                     node(user.identifier, "DotStep" + values[0], "style=\"bold\"" + red) +
                     edge(pair.identifier, user.identifier, " label=\"@\(second)\"") +
                     "  _\(box) -> _\(user.identifier.rawValue)[\(red) label=\"@0\"];\n" +
-                    node(pair.identifier, "External value" + values[1], "style=\"bold\"") +
+                    node(pair.identifier, "Set from outside" + values[1], "style=\"bold\"") +
                     node(idle.identifier, "DotStep", "style=\"dashed\" color=red") +
                     node(sum.identifier, "DotSum" + values[2], "style=\"bold\"" + red) +
                     edge(input.identifier, sum.identifier, red) +
                     edge(other.identifier, sum.identifier) +
-                    node(other.identifier, "External value" + values[3], "style=\"bold\"") +
-                    node(input.identifier, "External value" + values[4], "style=\"bold\"") +
+                    node(other.identifier, "Set from outside" + values[3], "style=\"bold\"") +
+                    node(input.identifier, "Set from outside" + values[4], "style=\"bold\"") +
                     "  _\(box)[label=\"\(box)\" shape=box];\n" +
                     "  _\(input.identifier.rawValue) -> _\(box)[label=\"@0\"];\n" +
                     "}\n"
@@ -354,7 +353,7 @@ struct GraphDescriptionTests {
                 return 1
             })
             _ = rule.value
-            let kept = node(input.identifier, "External value", "style=\"bold\"") + "}\n"
+            let kept = node(input.identifier, "Set from outside", "style=\"bold\"") + "}\n"
             #expect(inside == "digraph {\n" +
                 node(rule.identifier, "DotStep", "fillcolor=cyan style=\"dashed,filled\" color=red") + kept)
             #expect(graph.graphvizDescription(includeValues: false) ==
@@ -442,9 +441,9 @@ struct GraphDescriptionTests {
             func expected(_ label: String) -> String {
                 "digraph {\n  _\(id)[label=\"\(id): \(label)\" style=\"bold\"];\n}\n"
             }
-            #expect(dot(graph, [:]) == expected("External value"))
-            #expect(dot(graph, [.includeValues: true]) == expected("External value → abcdefghij"))
-            #expect(dot(graph, [.includeValues: true, .truncationLimit: 4]) == expected("Exte… → abcd…"))
+            #expect(dot(graph, [:]) == expected("Set from outside"))
+            #expect(dot(graph, [.includeValues: true]) == expected("Set from outside → abcdefghij"))
+            #expect(dot(graph, [.includeValues: true, .truncationLimit: 4]) == expected("Set … → abcd…"))
             #expect(dot(graph, [.includeValues: true, .truncationLimit: 0]) == expected("… → …"))
             #expect(dot(nil, [:]) == nil)
         }
