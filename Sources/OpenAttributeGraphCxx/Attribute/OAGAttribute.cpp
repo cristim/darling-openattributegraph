@@ -1762,32 +1762,13 @@ bool is_live_input(const StoredAttribute *entry, const StoredAttribute *input, c
     return input != entry && (!input->subgraphInvalid || observer->explicitInput || observer->handed == entry->update);
 }
 
-// Called with attributeLock held, which it gives up in between, for a rule that is marked as refreshing. Brings the inputs
-// of the rule up to date and tells whether one of them is not the one that the latest evaluation used.
-bool used_inputs_changed(StoredAttribute *entry) {
-    struct Stale {
-        StoredAttribute *input;
-        uint64_t used;
-    };
-    std::vector<Stale> stale;
-    for (const auto &[input, observer] : entry->inputs) {
-        if (!is_live_input(entry, input, observer)) continue;
-        // An input that lost its value gives the rule nothing to compare.
-        if (input->generation != observer->used || !input->hasValue) return true;
-        if (!is_stale_locked(input)) continue;
-        if (input->subgraphInvalid) return true;
-        stale.push_back({input, observer->used});
-    }
-    // In the order in which the rule first read them, up to the first change: the rule may not read the others again.
-    for (const auto &[input, used] : stale) {
-        pthread_mutex_unlock(&attributeLock);
-        get_value(input->id, input->id, OAGAttributeNil, 0, reinterpret_cast<OAGTypeID>(input->type), false);
-        pthread_mutex_lock(&attributeLock);
-        if (input->generation != used || !input->hasValue) return true;
-    }
-    // What ran just now can have changed another input or made one stale again. A mark from it adds nothing to a rule that is marked.
-    return !stale.empty() && std::any_of(entry->inputs.begin(), entry->inputs.end(), [entry](const auto &record) {
+// Called with attributeLock held, once update_inputs_locked brought the inputs of the latest run up to date. True if one
+// of the inputs is not the one that the latest evaluation used. A stale one counts as changed, unread: it is one that the
+// run did not read, or that became stale again, and the run evaluates it if it reads it, where a cancel is handled.
+bool used_inputs_changed(const StoredAttribute *entry) {
+    return std::any_of(entry->inputs.begin(), entry->inputs.end(), [entry](const auto &record) {
         const auto &[input, observer] = record;
+        // An input that lost its value gives the rule nothing to compare.
         return is_live_input(entry, input, observer) &&
             (input->generation != observer->used || !input->hasValue || is_stale_locked(input));
     });
@@ -1896,15 +1877,12 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         entry->refreshing = true;
         bool run = !entry->hasValue || update_inputs_locked(entry);
         // Only marked for something above: it runs if that changed one of its inputs.
-        if (run && entry->hasValue && entry->onlyMarked) {
-            const bool changed = used_inputs_changed(entry);
-            // What ran can also have asked for a run of this rule itself, which takes onlyMarked or the value away.
-            run = changed || !entry->onlyMarked || !entry->hasValue;
-            if (!run) {
-                entry->needsEvaluation = entry->onlyMarked = false;
-                // Clean without a run: a later change has to walk up to it again.
-                clear_marks_above(entry);
-            }
+        // What the refresh ran can have asked for a run of this rule itself, which takes onlyMarked or the value away.
+        if (run && entry->hasValue && entry->onlyMarked && !used_inputs_changed(entry)) {
+            run = false;
+            entry->needsEvaluation = entry->onlyMarked = false;
+            // Clean without a run: a later change has to walk up to it again.
+            clear_marks_above(entry);
         }
         entry->refreshing = false;
         if (!run) {
