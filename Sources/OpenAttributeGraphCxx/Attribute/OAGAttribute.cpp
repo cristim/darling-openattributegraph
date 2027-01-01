@@ -636,8 +636,9 @@ bool is_due_locked(const StoredAttribute *entry) {
 
 // Called with attributeLock held. True if the attribute, or a source it reads through, is about to be destroyed.
 bool is_invalidated_locked(OAGAttribute id) {
-    for (auto *entry = findAttribute(id); entry != nullptr; entry = findAttribute(entry->parent)) {
-        if (is_due_locked(entry)) return true;
+    for (; id != OAGAttributeNil; id = parent_of_locked(id).first) {
+        const auto *entry = findAttribute(id);
+        if (entry != nullptr && is_due_locked(entry)) return true;
     }
     return false;
 }
@@ -784,7 +785,7 @@ void destroy_invalidated_locked(OAGAttribute keep, const void *handlerGraph = nu
                 forget_input_locked(entry, observer);
                 keep_on_holder_locked(observer);
             }
-            // SwiftUI reads old rules after their subgraph is gone, so the last value stays readable.
+            // GUESS: SwiftUI may read an old rule after its subgraph is gone, so the last value stays readable.
             if (entry->hasValue && !entry->graphDestroyed) {
                 leftValues.emplace(entry->id, LeftValue{{entry->type, entry->storage}, entry->graph});
                 entry->storage = nullptr;
