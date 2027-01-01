@@ -1960,7 +1960,9 @@ _Nullable OAGSubgraphRef OAGGraphGetAttributeSubgraph2(OAGAttribute attribute) {
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute);
     const OAGSubgraphRef subgraph = entry != nullptr ? entry->subgraph : nullptr;
-    const OAGAttribute parent = entry != nullptr ? entry->parent : OAGAttributeNil;
+    OAGAttribute parent = entry != nullptr ? entry->parent : OAGAttributeNil;
+    // Destroyed links are still read through, and have no subgraph to give.
+    while (const auto *left = find_left_link(parent)) parent = left->parent;
     pthread_mutex_unlock(&attributeLock);
     return subgraph != nullptr || parent == OAGAttributeNil ? subgraph : OAGGraphGetAttributeSubgraph2(parent);
 }
@@ -1978,9 +1980,14 @@ OAGSubgraphRef cache_subgraph(OAGAttribute owner, OAGAttribute *source = nullptr
         // The owner's own subgraph, as on Apple platforms: an offset's, not its source's.
         entry = findAttribute(owner);
         // An offset made without a current subgraph has none of its own: then its source's.
+        auto id = owner;
         while (entry != nullptr && entry->ownerSubgraph == nullptr && !entry->subgraphInvalid &&
                entry->parent != OAGAttributeNil) {
-            entry = findAttribute(entry->parent);
+            // Destroyed links are still read through, and have no subgraph to give.
+            do {
+                id = parent_of_locked(id).first;
+            } while (find_left_link(id) != nullptr);
+            entry = findAttribute(id);
         }
     } else if (static_cast<const void *>(subgraph) == updatingSubgraph) {
         entry = findAttribute(updatingAttribute);
