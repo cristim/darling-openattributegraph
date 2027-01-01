@@ -96,6 +96,23 @@ private struct DestroyedRule: Rule, Hashable, ObservedAttribute {
 @MainActor
 @Suite(.enabled(if: attributeGraphVendor == .oag))
 struct CachedValueTests {
+    // The offset made without a subgraph has its source's, also through a destroyed offset.
+    @Test
+    func anOwnerOverADestroyedOffsetCachesInItsSourcesSubgraph() {
+        let graph = Graph()
+        let subgraph = Subgraph(graph: graph)
+        let child = Subgraph(graph: graph)
+        let source = subgraph.apply { Attribute(value: 1) }
+        let offset = child.apply { source.unsafeOffset(at: 0, as: Int.self) }
+        let owner = offset.unsafeOffset(at: 0, as: Int.self)
+        let rule = Doubling(source: source, log: Log())
+        child.invalidate()
+
+        #expect(rule.cachedValue(owner: owner.identifier) == 2)
+        #expect(rule.cachedValueIfExists(owner: owner.identifier) == 2)
+        withExtendedLifetime(graph) {}
+    }
+
     // Apple platforms abort in all these cases but the last.
     @Test
     func ifExistsGivesNilWhenThereIsNothingToFind() {
