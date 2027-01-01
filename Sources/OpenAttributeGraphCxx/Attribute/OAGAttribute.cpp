@@ -2150,11 +2150,16 @@ const void OAG::Graph::value_mark_all() const OAG_NOEXCEPT {
 void OAGGraphVerifyType(OAGAttribute attribute, OAGTypeID type) {
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute);
+    OAGAttribute id = attribute;
     // An indirect attribute has the type of its source.
-    while (entry != nullptr && entry->defaultSource != OAGAttributeNil) entry = findAttribute(entry->parent);
-    // GUESS: an offset attribute records no type, so it passes with any.
-    const bool matches = entry != nullptr &&
-        (entry->parent != OAGAttributeNil || reinterpret_cast<OAGTypeID>(entry->type) == type);
+    while (entry != nullptr && entry->defaultSource != OAGAttributeNil) {
+        id = entry->parent;
+        entry = findAttribute(id);
+    }
+    // GUESS: an offset attribute records no type, so it passes with any, and so does a destroyed one still read through.
+    const bool matches = entry != nullptr
+        ? entry->parent != OAGAttributeNil || reinterpret_cast<OAGTypeID>(entry->type) == type
+        : id != attribute && find_left_link(id) != nullptr;
     pthread_mutex_unlock(&attributeLock);
     if (!matches) OAG::precondition_failure("attribute %u has another type", static_cast<uint32_t>(attribute));
 }
@@ -2203,9 +2208,14 @@ OAGSubgraphRef cache_subgraph(OAGAttribute owner, OAGAttribute *source = nullptr
         // The owner's own subgraph, as on Apple platforms: an offset's, not its source's.
         entry = findAttribute(owner);
         // An offset made without a current subgraph has none of its own: then its source's.
+        auto id = owner;
         while (entry != nullptr && entry->ownerSubgraph == nullptr && !entry->subgraphInvalid &&
                entry->parent != OAGAttributeNil) {
-            entry = findAttribute(entry->parent);
+            // Destroyed links are still read through, and have no subgraph to give.
+            do {
+                id = parent_of_locked(id).first;
+            } while (find_left_link(id) != nullptr);
+            entry = findAttribute(id);
         }
     } else if (static_cast<const void *>(subgraph) == updatingSubgraph) {
         entry = findAttribute(updatingAttribute);
