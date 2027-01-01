@@ -1768,9 +1768,10 @@ bool is_live_input(const StoredAttribute *entry, const StoredAttribute *input, c
 bool used_inputs_changed(const StoredAttribute *entry) {
     return std::any_of(entry->inputs.begin(), entry->inputs.end(), [entry](const auto &record) {
         const auto &[input, observer] = record;
-        // An input that lost its value gives the rule nothing to compare.
+        // An input that lost its value gives the rule nothing to compare. A reader of a cached value runs again also
+        // when that comes out equal, as measured on macOS.
         return is_live_input(entry, input, observer) &&
-            (input->generation != observer->used || !input->hasValue || is_stale_locked(input));
+            (input->generation != observer->used || !input->hasValue || input->cacheKey || is_stale_locked(input));
     });
 }
 
