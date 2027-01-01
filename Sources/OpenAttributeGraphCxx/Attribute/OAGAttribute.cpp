@@ -195,7 +195,8 @@ struct ObservedGeneration {
     // The smallest identifier it was read by in the latest update of the owner that read it: where a search puts it.
     OAGAttribute leastReadAs = OAGAttributeNil;
     uint64_t leastUpdate = 0;
-    // The generation of the input that the owner's latest evaluation used. 0 is none, as the owner did not run since.
+    // The generation of the input that the owner's latest evaluation used: the one it read or asked about, else the one
+    // from the start of that run, or from when the record was made.
     uint64_t used = 0;
 };
 
@@ -536,6 +537,8 @@ ObservedGeneration *findOrAddObserver(StoredAttribute *input, StoredAttribute *o
         for (cursor = &input->observers; *cursor != nullptr;) cursor = &(*cursor)->next;
         *cursor = new ObservedGeneration{owner->id, readAs, key, nullptr};
         owner->inputs.emplace_back(input, *cursor);
+        // As for the inputs there were when the run started: a later change is one.
+        (*cursor)->used = input->generation;
         if (!owner->updating) clear_marks(input);
     }
     (*cursor)->readAs = readAs;
@@ -1912,6 +1915,9 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         entry->previousUpdate = entry->update;
         entry->update = ++updateCount;
         entry->needsEvaluation = false;
+        // What the run does not read changes nothing until it changes again, also while the rule runs. A read records
+        // what it hands out.
+        for (const auto &[input, observer] : entry->inputs) observer->used = input->generation;
         pthread_mutex_unlock(&attributeLock);
         const OAGAttribute previous = updatingAttribute;
         const bool previousModified = updatingRunModified;
@@ -1951,10 +1957,6 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
             // A cancelled run may not have got to its reads and registrations, so it gives up none.
             drop_given_up_inputs(entry);
             entry->selfModified = false;
-        }
-        // What it did not read this time changes nothing until it changes again.
-        for (const auto &[input, observer] : entry->inputs) {
-            if (observer->handed != entry->update) observer->used = input->generation;
         }
         // Ending the use runs destroy() and deinitializers, which may take the value away: evaluate again then, and
         // only then. A run that ended without a value, or an input they changed, could go on for ever.
@@ -2672,6 +2674,8 @@ bool OAGGraphAnyInputsChanged(const OAGAttribute *excluded_inputs, size_t count)
     pthread_mutex_lock(&attributeLock);
     // The rule is running or in OAGGraphWithUpdate, and the use of either keeps `owner`.
     for (const auto &[entry, observer] : inputs_locked(owner, excluded_inputs, count)) {
+        // What a running rule asked about and did not read counts as used.
+        if (owner->updating && observer->handed != owner->update) observer->used = entry->generation;
         // A registered input that never ran has no generation to compare: as on macOS it is news.
         if (observer->registered && !entry->hasValue) {
             changed = true;
