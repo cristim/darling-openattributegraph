@@ -177,7 +177,7 @@ struct SetValueTests {
     }
 
     @Test
-    func anEqualOutputOfARuleIsAChange() {
+    func anEqualOutputOfARuleIsNoChange() {
         withSubgraph {
             let log = Log()
             let source = Attribute(value: 1)
@@ -185,7 +185,7 @@ struct SetValueTests {
             let changes = Attribute(ChangeCounter(source: constant, log: log))
             #expect(changes.value == 1)
             #expect(source.setValue(2))
-            #expect(changes.value == 2)
+            #expect(changes.value == 1)
         }
     }
 
