@@ -1697,7 +1697,9 @@ _Nullable OAGSubgraphRef OAGGraphGetAttributeSubgraph2(OAGAttribute attribute) {
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute);
     const OAGSubgraphRef subgraph = entry != nullptr ? entry->subgraph : nullptr;
-    const OAGAttribute parent = entry != nullptr ? entry->parent : OAGAttributeNil;
+    OAGAttribute parent = entry != nullptr ? entry->parent : OAGAttributeNil;
+    // Destroyed links are still read through, and have no subgraph to give.
+    while (const auto *left = find_left_link(parent)) parent = left->parent;
     pthread_mutex_unlock(&attributeLock);
     return subgraph != nullptr || parent == OAGAttributeNil ? subgraph : OAGGraphGetAttributeSubgraph2(parent);
 }
