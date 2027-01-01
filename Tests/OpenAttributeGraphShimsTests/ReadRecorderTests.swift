@@ -617,6 +617,7 @@ struct ReadRecorderTests {
                 #expect(rule.value == value)
             }
             source.value = 2
+            trigger.value = 4
             #expect(rule.value == 4)
             // The input's own store spares the reader.
             _ = input.value
