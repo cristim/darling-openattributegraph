@@ -9,6 +9,7 @@
 #ifdef SWIFT_TESTING
 
 #include <Utilities/ForwardList.hpp>
+#include <Utilities/find_in_both.hpp>
 #include <Utilities/Heap.hpp>
 #include <Utilities/HashTable.hpp>
 #include <Utilities/cf_ptr.hpp>
@@ -121,6 +122,55 @@ private:
 
 inline int CustomTableTestHelper::_remove_key_count = 0;
 inline int CustomTableTestHelper::_remove_value_count = 0;
+
+// MARK: - find_in_both
+
+/// Records as an attribute graph keeps them: each is in the list of one input and in the vector of one owner. Input 0
+/// has a record of every owner, and owner 0 one of every input.
+class FindInBothTestHelper {
+    struct Record {
+        size_t owner;
+        size_t input;
+        Record *_Nullable next;
+    };
+    std::vector<Record *> _lists;
+    std::vector<std::vector<std::pair<size_t, Record *>>> _owners;
+    size_t _comparisons = 0;
+
+    void add(size_t input, size_t owner) {
+        auto **cursor = &_lists[input];
+        while (*cursor != nullptr) cursor = &(*cursor)->next;
+        *cursor = new Record{owner, input, nullptr};
+        _owners[owner].emplace_back(input, *cursor);
+    }
+
+    FindInBothTestHelper(size_t inputs, size_t owners) : _lists(inputs), _owners(owners) {
+        for (size_t input = 1; input < inputs; ++input) add(input, 0);
+        for (size_t owner = 1; owner < owners; ++owner) add(0, owner);
+    }
+
+    ~FindInBothTestHelper() {
+        for (const auto &records : _owners) {
+            for (const auto &record : records) delete record.second;
+        }
+    }
+
+public:
+    static FindInBothTestHelper *create(size_t inputs, size_t owners) { return new FindInBothTestHelper(inputs, owners); }
+    static void destroy(FindInBothTestHelper *value) { delete value; }
+
+    /// True if the record of the two is found.
+    bool find(size_t input, size_t owner) {
+        const auto *record = find_in_both(
+            _lists[input], _owners[owner],
+            [&](const Record &node) { return ++_comparisons, node.owner == owner; },
+            [&](const auto &entry) { return ++_comparisons, entry.first == input; });
+        return record != nullptr && record->input == input && record->owner == owner;
+    }
+
+    /// Of all calls of `find`.
+    size_t comparisons() const { return _comparisons; }
+} SWIFT_UNSAFE_REFERENCE;
 
 // MARK: - cf_ptr
 
