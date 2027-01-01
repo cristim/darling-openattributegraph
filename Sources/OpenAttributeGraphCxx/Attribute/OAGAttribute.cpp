@@ -616,8 +616,9 @@ void notify_invalidation(OAGAttribute attribute) {
 
 // Called with attributeLock held. True if the attribute, or a source it reads through, waits to be destroyed.
 bool is_invalidated_locked(OAGAttribute id) {
-    for (auto *entry = findAttribute(id); entry != nullptr; entry = findAttribute(entry->parent)) {
-        if (entry->subgraphInvalid) return true;
+    for (; id != OAGAttributeNil; id = parent_of_locked(id).first) {
+        const auto *entry = findAttribute(id);
+        if (entry != nullptr && entry->subgraphInvalid) return true;
     }
     return false;
 }
