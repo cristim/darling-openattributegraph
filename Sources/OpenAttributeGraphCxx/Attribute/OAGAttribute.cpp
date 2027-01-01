@@ -1486,8 +1486,9 @@ bool used_inputs_changed(StoredAttribute *entry) {
     std::vector<Stale> stale;
     for (const auto &[input, observer] : entry->inputs) {
         if (!is_live_input(entry, input, observer)) continue;
-        // An input that lost its value gives the rule nothing to compare.
-        if (input->generation != observer->used || !input->hasValue) return true;
+        // An input that lost its value gives the rule nothing to compare. A reader of a cached value runs again also
+        // when that comes out equal, as measured on macOS.
+        if (input->generation != observer->used || !input->hasValue || input->cacheKey) return true;
         if (!is_stale_locked(input)) continue;
         if (input->subgraphInvalid) return true;
         stale.push_back({input, observer->used});
