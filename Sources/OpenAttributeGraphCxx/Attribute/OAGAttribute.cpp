@@ -1987,11 +1987,14 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         }
     } else if (value != nullptr && recorder != attribute) {
         if (auto *owner = findAttribute(recorder); owner != nullptr) {
+            const size_t records = owner->inputs.size();
             auto *observer = findOrAddObserver(entry, owner, readAs);
+            const bool isNew = owner->inputs.size() != records;
             const bool isFirst = std::exchange(observer->handed, owner->update) != owner->update;
             observer->uncounted = uncountedRerun;
-            // Whoever is lent a value later than the first one may differ from the one that has the first.
-            if (isFirst) observer->used = entry->generation;
+            // Whoever is lent a value later than the first one may differ from the one that has the first. An idle owner
+            // that had the record did not run with this value: a change since its run has to stay one.
+            if (isFirst && (owner->updating || isNew)) observer->used = entry->generation;
             // A recorder that is not running has not seen the value: its next evaluation must still find it changed.
             // One running on another thread counts as running here.
             if (owner->updating) {

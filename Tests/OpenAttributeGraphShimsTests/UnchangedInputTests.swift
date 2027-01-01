@@ -210,6 +210,26 @@ struct UnchangedInputTests {
     }
 
     @Test
+    func aValueLentToAnIdleRuleKeepsItsChange() {
+        withGraph { _, _ in
+            var runs = 0
+            let source = Attribute(value: 1)
+            let rule = Attribute(BodyRule { () -> Int in
+                runs += 1
+                return 5
+            })
+            _ = rule.value
+            rule.addInput(source, options: [], token: 0)
+            _ = rule.value
+            let before = runs
+            source.value = 2
+            _ = AnyRuleContext(attribute: rule.identifier)[source]
+            _ = rule.value
+            #expect(runs == before + 1)
+        }
+    }
+
+    @Test
     func aRuleInAMovedSubgraphFollowsItsInput() {
         withGraph { graph, root in
             let child = Subgraph(graph: graph)
