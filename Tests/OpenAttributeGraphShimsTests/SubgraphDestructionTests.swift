@@ -410,7 +410,7 @@ struct SubgraphDestructionTests {
         let offset = offsetSubgraph.apply { source.unsafeOffset(at: 0, as: Int.self) }
         let outer = live.apply { offset.unsafeOffset(at: 0, as: Int.self) }
         offsetSubgraph.invalidate()
-        #expect(outer.identifier.subgraph2 === live)
+        #expect(outer.identifier.subgraphOrNil === live)
     }
 
     // destroy() runs as the use of the read ends and takes the new value away.
