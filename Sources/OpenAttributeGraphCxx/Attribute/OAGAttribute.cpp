@@ -101,7 +101,8 @@ struct ObservedGeneration {
     // the one in which anyInputsChanged reported a change.
     uint64_t handed = 0;
     uint64_t heard = 0;
-    // The generation of the input that the owner's latest evaluation used. 0 is none, as the owner did not run since.
+    // The generation of the input that the owner's latest evaluation used: the one it read or asked about, else the one
+    // from the start of that run, or from when the record was made.
     uint64_t used = 0;
 };
 
@@ -293,6 +294,8 @@ ObservedGeneration *findOrAddObserver(StoredAttribute *input, StoredAttribute *o
         for (cursor = &input->observers; *cursor != nullptr;) cursor = &(*cursor)->next;
         *cursor = new ObservedGeneration{owner->id, readAs, key, nullptr};
         owner->inputs.emplace_back(input, *cursor);
+        // As for the inputs there were when the run started: a later change is one.
+        (*cursor)->used = input->generation;
     }
     (*cursor)->readAs = readAs;
     return *cursor;
@@ -888,6 +891,9 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         entry->previousUpdate = entry->update;
         entry->update = ++updateCount;
         entry->needsEvaluation = false;
+        // What the run does not read changes nothing until it changes again, also while the rule runs. A read records
+        // what it hands out.
+        for (const auto &[input, observer] : entry->inputs) observer->used = input->generation;
     }
     pthread_mutex_unlock(&attributeLock);
     if (needsUpdate) {
@@ -905,10 +911,6 @@ OAGValue get_value(OAGAttribute attribute, OAGAttribute readAs, OAGAttribute rec
         entry->updating = false;
         entry->evaluated = true;
         drop_given_up_inputs(entry);
-        // What it did not read this time changes nothing until it changes again.
-        for (const auto &[input, observer] : entry->inputs) {
-            if (observer->handed != entry->update) observer->used = input->generation;
-        }
         pthread_mutex_unlock(&attributeLock);
     }
     pthread_mutex_lock(&attributeLock);
@@ -1237,6 +1239,7 @@ bool OAGGraphAnyInputsChanged(const OAGAttribute *excluded_inputs, size_t count)
     pthread_mutex_lock(&attributeLock);
     // Entries are never freed.
     for (const auto &[entry, observer] : inputs_locked(owner, excluded_inputs, count)) {
+        if (observer->handed != owner->update) observer->used = entry->generation;
         if (observer->known.observe(entry->generation, owner->update)) {
             observer->heard = owner->update;
             changed = true;
