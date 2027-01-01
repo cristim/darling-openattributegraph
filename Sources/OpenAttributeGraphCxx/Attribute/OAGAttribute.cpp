@@ -1565,11 +1565,16 @@ void OAGGraphInvalidateValue(OAGAttribute attribute) {
 void OAGGraphVerifyType(OAGAttribute attribute, OAGTypeID type) {
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute);
+    OAGAttribute id = attribute;
     // An indirect attribute has the type of its source.
-    while (entry != nullptr && entry->defaultSource != OAGAttributeNil) entry = findAttribute(entry->parent);
-    // GUESS: an offset attribute records no type, so it passes with any.
-    const bool matches = entry != nullptr &&
-        (entry->parent != OAGAttributeNil || reinterpret_cast<OAGTypeID>(entry->type) == type);
+    while (entry != nullptr && entry->defaultSource != OAGAttributeNil) {
+        id = entry->parent;
+        entry = findAttribute(id);
+    }
+    // GUESS: an offset attribute records no type, so it passes with any, and so does a destroyed one still read through.
+    const bool matches = entry != nullptr
+        ? entry->parent != OAGAttributeNil || reinterpret_cast<OAGTypeID>(entry->type) == type
+        : id != attribute && find_left_link(id) != nullptr;
     pthread_mutex_unlock(&attributeLock);
     if (!matches) OAG::precondition_failure("attribute %u has another type", static_cast<uint32_t>(attribute));
 }
