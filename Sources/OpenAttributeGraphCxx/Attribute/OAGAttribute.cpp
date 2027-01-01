@@ -764,7 +764,7 @@ void destroy_invalidated_locked(OAGAttribute keep, const void *handlerGraph = nu
                 forget_input_locked(entry, observer);
                 keep_on_holder_locked(observer);
             }
-            // SwiftUI reads old rules after their subgraph is gone, so the last value stays readable.
+            // GUESS: SwiftUI may read an old rule after its subgraph is gone, so the last value stays readable.
             if (entry->hasValue && !entry->graphDestroyed) {
                 leftValues.emplace(entry->id, LeftValue{{entry->type, entry->storage}, entry->graph});
                 entry->storage = nullptr;
