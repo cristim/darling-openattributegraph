@@ -949,7 +949,7 @@ void destroy_round_locked(const std::vector<OAG::DestructionQueue *> &round) {
             forget_input_locked(entry, observer);
             keep_on_holder_locked(observer);
         }
-        // SwiftUI reads old rules after their subgraph is gone, so the last value stays readable.
+        // GUESS: SwiftUI may read an old rule after its subgraph is gone, so the last value stays readable.
         if (entry->hasValue && !entry->graphDestroyed) {
             leftValues.emplace(entry->id, LeftValue{{entry->type, entry->storage}, entry->graph});
             entry->storage = nullptr;
@@ -980,8 +980,9 @@ void destroy_invalidated_locked(std::vector<OAG::DestructionQueue *> &used, OAGA
             }
         }
         // Checked every round: destroy() and deinitializers may invalidate what `keep` reads through.
-        for (auto *entry = findAttribute(keep); entry != nullptr; entry = findAttribute(entry->parent)) {
-            if (is_due_locked(entry)) leave(entry->queue);
+        for (auto id = keep; id != OAGAttributeNil; id = parent_of_locked(id).first) {
+            const auto *entry = findAttribute(id);
+            if (entry != nullptr && is_due_locked(entry)) leave(entry->queue);
         }
         if (handlerGraph != nullptr) leave(waiting_in_graph_locked(handlerGraph));
         if (round.empty()) return;
