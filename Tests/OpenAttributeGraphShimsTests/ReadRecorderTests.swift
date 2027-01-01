@@ -85,6 +85,7 @@ private struct Layout {
     var owner: AnyAttribute
     var child: Attribute<Layout>?
     var leaf: Int
+    var seed: Int
 }
 
 private struct LayoutRule: StatefulRule {
@@ -96,11 +97,11 @@ private struct LayoutRule: StatefulRule {
 
     mutating func updateValue() {
         log.owner += 1
-        value = Layout(owner: attribute.identifier, child: child, leaf: child == nil ? source.value : 0)
+        value = Layout(owner: attribute.identifier, child: child, leaf: child == nil ? source.value : 0, seed: log.owner)
     }
 }
 
-/// Like a layout computer: the children are read later, through the context of the rule that made the layout.
+/// Like a layout computer: the seed tells a new layout from the one before, and the children are read later, through the context of the rule that made the layout.
 private func size(of layout: Layout) -> Int {
     layout.child.map { size(of: AnyRuleContext(attribute: layout.owner)[$0]) } ?? layout.leaf
 }
@@ -138,11 +139,13 @@ private struct CycleRule: StatefulRule {
 private struct AskingRule: StatefulRule {
     typealias Value = Int
 
+    @Attribute var trigger: Int
     @Attribute var input: Pair
     let log: Log
 
     mutating func updateValue() {
-        if hasValue { log.changed.append(Graph.anyInputsChanged(excluding: [])) }
+        _ = trigger
+        if hasValue { log.changed.append(Graph.anyInputsChanged(excluding: [$trigger.identifier])) }
         value = hasValue && log.changed.last == false ? value : input.second
     }
 }
@@ -351,12 +354,12 @@ struct ReadRecorderTests {
             layouts[5].invalidateValue()
             #expect(display.value == 6)
             readAll()
-            #expect([log.owner, log.size, log.child] == [12, 12, 2])
+            #expect([log.owner, log.size, log.child] == [12, 12, 1])
 
             source.value = 2
             #expect(display.value == 12)
             readAll()
-            #expect([log.owner, log.size, log.child] == [18, 18, 3])
+            #expect([log.owner, log.size, log.child] == [18, 18, 2])
         }
         withExtendedLifetime(graph) {}
     }
@@ -400,7 +403,8 @@ struct ReadRecorderTests {
             let readers = Readers()
             let source = Attribute(value: 1)
             let input = Attribute(CycleRule(source: source, readers: readers))
-            readers.attributes = [Attribute(AskingRule(input: input, log: log))]
+            // Changes together with the input, so that the reader runs while the input does.
+            readers.attributes = [Attribute(AskingRule(trigger: source, input: input, log: log))]
             #expect(readers.attributes[0].value == 1)
 
             source.value = 2
@@ -571,8 +575,9 @@ struct ReadRecorderTests {
             case .partAssignment:
                 second.value = 100
             default:
-                // A change from outside marks every observer, so the rule runs before the input does.
+                // The change of the trigger, which the rule read first, runs the rule before the input runs.
                 source.value = 2
+                trigger.value = 4
                 #expect(rule.value == 4)
                 switches.writesFromNestedRule = change == .assignmentFromANestedRule
                 switches.writesPart = change == .ownPartWrite
@@ -617,7 +622,7 @@ struct ReadRecorderTests {
             let input = Attribute(SilentRule(source: source, switches: switches))
             let lender = Attribute(BodyRule {
                 log.owner += 1
-                return 0
+                return log.owner
             })
             let borrower = Attribute(BodyRule {
                 _ = lender.value
