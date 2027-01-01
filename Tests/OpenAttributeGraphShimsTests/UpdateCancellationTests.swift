@@ -460,6 +460,28 @@ struct UpdateCancellationTests {
     }
 
     @Test
+    func aMarkedRuleWhoseInputCancelsIsCheckedAgain() {
+        scene { _, _, log in
+            let input = Attribute(value: 10)
+            let a = rule(log, "a") { step, n in
+                step.store(input.value / 10)
+                if n == 2 { __OAGGraphCancelUpdate() }
+            }
+            let outer = rule(log, "outer") { step, _ in step.store(a.value) }
+            #expect(outer.value == 1)
+            input.value = 11
+            #expect(outer.value == 1)
+            #expect(isDirty(outer))
+            #expect(outer.value == 1)
+            #expect(!isDirty(outer))
+            #expect(log.runs["outer"] == 1)
+            input.value = 20
+            #expect(outer.value == 2)
+            #expect(log.runs["outer"] == 2)
+        }
+    }
+
+    @Test
     func anInputNotReadInTheLatestRunIsNotEvaluatedEarly() {
         scene { _, _, log in
             let gate = Attribute(value: 1)
@@ -519,7 +541,7 @@ struct UpdateCancellationTests {
     // has no news when the set comes.
     @Test
     func aValueSetWhileInputsRunIsNotLost() {
-        scene { _, _, log in
+        scene { graph, _, log in
             let ext = Attribute(value: 1)
             let input = Attribute(value: 1)
             let a = rule(log, "a") { step, _ in step.store(10 * ext.value) }
@@ -535,7 +557,8 @@ struct UpdateCancellationTests {
                 }
             }
             #expect(outer.value == 11)
-            input.value = 2
+            // A changed input would be news to the cancelled run, and an unchanged one does not run it.
+            graph.invalidateAllValues()
             #expect(outer.value == 11)
             #expect(outer.value == 91)
         }
