@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <pthread.h>
 #include <tuple>
@@ -309,6 +310,10 @@ void registerAttribute(StoredAttribute *entry) {
     entry->next = attributes;
     attributes = entry;
 }
+
+// The attributes with flags, oldest first: subgraph updates and dirty checks look only at them.
+// Guarded by attributeLock.
+std::map<OAGAttribute, StoredAttribute *> &flaggedAttributes = *new std::map<OAGAttribute, StoredAttribute *>;
 
 // The cached attributes, until they are destroyed or their subgraph is released, when its address can be used again.
 // Guarded by attributeLock.
@@ -926,6 +931,7 @@ void destroy_round_locked(const std::vector<OAG::DestructionQueue *> &round) {
         }
         *cursor = entry->next;
         attributeTable[static_cast<size_t>(entry->id) / kAttributeIDStride] = nullptr;
+        flaggedAttributes.erase(entry->id);
         uncache_locked(entry);
         removed.insert(entry->id);
         batch.push_back(entry);
@@ -1287,17 +1293,22 @@ void OAGGraphSetFlags(OAGAttribute attribute, OAGAttributeFlags flags) {
     id.checkIsDirect();
     pthread_mutex_lock(&attributeLock);
     auto *entry = findAttribute(attribute);
-    if (entry != nullptr) entry->flags = static_cast<uint8_t>(flags);
+    if (entry != nullptr) {
+        entry->flags = static_cast<uint8_t>(flags);
+        if (entry->flags != 0) flaggedAttributes.emplace(entry->id, entry);
+        else flaggedAttributes.erase(entry->id);
+    }
     pthread_mutex_unlock(&attributeLock);
 }
 
 // The attributes that subgraph updates, applies and dirty checks work on (see OAGSubgraph.cpp).
 std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraphRef> &subgraphs, OAGAttributeFlags flags,
                                                    bool onlyDirty) {
+    // In creation order, as inputs are created before the rules that read them.
     std::vector<OAGAttribute> result;
     const std::unordered_set<OAGSubgraphRef> wanted(subgraphs.begin(), subgraphs.end());
     pthread_mutex_lock(&attributeLock);
-    for (auto *entry = attributes; entry != nullptr; entry = entry->next) {
+    for (const auto &[id, entry] : flaggedAttributes) {
         if (entry->subgraph == nullptr || entry->subgraphInvalid || (entry->flags & flags) == 0) continue;
         if (wanted.count(entry->subgraph) == 0) continue;
         if (onlyDirty) {
@@ -1306,11 +1317,9 @@ std::vector<OAGAttribute> OAGAttributesOfSubgraphs(const std::vector<OAGSubgraph
         }
         // An apply or update keeps what it lists, also if its own callbacks invalidate it.
         hold_locked(entry->queue);
-        result.push_back(entry->id);
+        result.push_back(id);
     }
     pthread_mutex_unlock(&attributeLock);
-    // The list is newest first; evaluate in creation order, as inputs are created before the rules that read them.
-    std::reverse(result.begin(), result.end());
     return result;
 }
 
