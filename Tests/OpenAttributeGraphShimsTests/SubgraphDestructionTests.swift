@@ -401,6 +401,18 @@ struct SubgraphDestructionTests {
         Attribute<Int>(identifier: indirect.identifier).validate()
     }
 
+    @Test
+    func anOffsetOverADestroyedOffsetHasTheSubgraphOfItsSource() {
+        let live = makeSubgraph()
+        let offsetSubgraph = makeSubgraph()
+        defer { withExtendedLifetime((live, offsetSubgraph)) {} }
+        let source = live.apply { Attribute(value: 5) }
+        let offset = offsetSubgraph.apply { source.unsafeOffset(at: 0, as: Int.self) }
+        let outer = live.apply { offset.unsafeOffset(at: 0, as: Int.self) }
+        offsetSubgraph.invalidate()
+        #expect(outer.identifier.subgraph2 === live)
+    }
+
     // destroy() runs as the use of the read ends and takes the new value away.
     @Test
     func aValueTakenAsItsReadEndsIsEvaluatedAgain() {
